@@ -311,3 +311,67 @@ describe('CampusService.createRoom', () => {
     expect(room).toMatchObject({ roomNumber: '101', blockId: 'block1', schoolSlug: 's1' });
   });
 });
+
+// Hostel & transport billing setup (P1): block totals were never updated
+// when rooms were added (every block showed 0 beds), and allocations
+// ignored the route/room's own monthly fee unless the caller re-sent it.
+describe('CampusService - block totals and fee defaults', () => {
+  it('adds the new room and its beds to the block totals', async () => {
+    const { service, blockModel } = makeService({ block: { ...BLOCK, name: 'Boys Block' } });
+    const room = await service.createRoom({ roomNumber: '101', blockId: 'block1', schoolSlug: 's1', capacity: 4 });
+    expect(room).toMatchObject({ blockName: 'Boys Block', capacity: 4 });
+    expect(blockModel.updateOne).toHaveBeenCalledWith(
+      { _id: 'block1', schoolSlug: 's1' }, { $inc: { totalRooms: 1, totalBeds: 4 } },
+    );
+  });
+
+  it('requires a block for a new room', async () => {
+    const { service } = makeService();
+    await expect(service.createRoom({ roomNumber: '101', schoolSlug: 's1', capacity: 2 })).rejects.toThrow(BadRequestException);
+  });
+
+  it('defaults the hostel fee to the room fee', async () => {
+    const { service, allocationModel } = makeService({ room: { ...ROOM, roomNumber: '12', monthlyFee: 8000 }, block: { ...BLOCK, name: 'Boys Block' } });
+    await service.allocateHostel({ studentId: '507f1f77bcf86cd799439011', roomId: 'room1', blockId: 'block1', schoolSlug: 's1' });
+    expect(allocationModel).toHaveBeenCalledWith(expect.objectContaining({ monthlyFee: 8000, blockName: 'Boys Block', roomNumber: '12' }));
+  });
+
+  it('keeps an explicit hostel fee, including a 0 waiver', async () => {
+    const { service, allocationModel } = makeService({ room: { ...ROOM, monthlyFee: 8000 }, block: BLOCK });
+    await service.allocateHostel({ studentId: '507f1f77bcf86cd799439011', roomId: 'room1', blockId: 'block1', schoolSlug: 's1', monthlyFee: 0 });
+    expect(allocationModel).toHaveBeenCalledWith(expect.objectContaining({ monthlyFee: 0 }));
+  });
+
+  it('defaults the transport fee and route name to the route', async () => {
+    const { service, studentTransportModel } = makeService({ route: { _id: 'route1', schoolSlug: 's1', name: 'Route A - DHA', monthlyFee: 3000 } });
+    await service.allocateStudentTransport({ studentId: '507f1f77bcf86cd799439011', routeId: 'route1', schoolSlug: 's1' });
+    expect(studentTransportModel).toHaveBeenCalledWith(expect.objectContaining({ monthlyFee: 3000, routeName: 'Route A - DHA' }));
+  });
+
+  it('keeps an explicit transport fee', async () => {
+    const { service, studentTransportModel } = makeService({ route: { _id: 'route1', schoolSlug: 's1', name: 'Route A', monthlyFee: 3000 } });
+    await service.allocateStudentTransport({ studentId: '507f1f77bcf86cd799439011', routeId: 'route1', schoolSlug: 's1', monthlyFee: '2500' });
+    expect(studentTransportModel).toHaveBeenCalledWith(expect.objectContaining({ monthlyFee: 2500 }));
+  });
+
+  it('lets an allocation fee be edited', async () => {
+    const { service, allocationModel } = makeService({ allocationFindOneAndUpdateResult: { _id: 'a1' } });
+    await service.updateHostelAllocation('a1', 's1', { monthlyFee: 7500 });
+    expect(allocationModel.findOneAndUpdate).toHaveBeenCalledWith({ _id: 'a1', schoolSlug: 's1' }, { $set: { monthlyFee: 7500 } }, { new: true });
+  });
+});
+
+describe('CampusService.updateRoute', () => {
+  it('ignores tenant, code and student-count fields in the body', async () => {
+    const { service, routeModel } = makeService();
+    routeModel.findOneAndUpdate = jest.fn().mockResolvedValue({ _id: 'route1' });
+    await service.updateRoute('route1', 's1', { name: 'Route B', monthlyFee: '4000', schoolSlug: 'other', totalStudents: 99, code: 'X', _id: 'y' });
+    expect(routeModel.findOneAndUpdate).toHaveBeenCalledWith({ _id: 'route1', schoolSlug: 's1' }, { $set: { name: 'Route B', monthlyFee: 4000 } }, { new: true });
+  });
+
+  it('404s for a route outside this tenant', async () => {
+    const { service, routeModel } = makeService();
+    routeModel.findOneAndUpdate = jest.fn().mockResolvedValue(null);
+    await expect(service.updateRoute('route1', 's1', { name: 'x' })).rejects.toThrow(NotFoundException);
+  });
+});
