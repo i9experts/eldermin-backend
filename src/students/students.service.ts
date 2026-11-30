@@ -14,6 +14,7 @@ import { mergeBehaviour360 } from './student-360-behaviour.util';
 import { Model, Types } from 'mongoose';
 
 import { Student, StudentDocument } from './schemas/student.schema';
+import { SmsService } from '../email/sms.service';
 import { UploadService } from '../upload/upload.service';
 import { Family, FamilyDocument } from '../families/schemas/family.schema';
 import { Campus, Grade, GradeDocument, AcademicYear, AcademicYearDocument } from '../organization/schemas/organization.schema';
@@ -165,6 +166,9 @@ export class StudentsService {
     // review in staff-portal.service.ts). Optional, appended last, same reasoning as above.
     @Optional() @InjectModel(StudentLeave.name) private studentLeaveModel?: Model<StudentLeaveDocument>,
     @Optional() @InjectModel(Notification.name) private notificationModel?: Model<NotificationDocument>,
+    // Absence/late SMS to guardians (per-school opt-in). Optional and last,
+    // same reasoning as the models above.
+    @Optional() private smsService?: SmsService,
   ) {}
 
   // ============================================================
@@ -2466,7 +2470,7 @@ export class StudentsService {
     return saved;
   }
 
-  /** In-app heads-up to the guardian when their child is marked absent or late. */
+  /** In-app heads-up to the guardian when their child is marked absent or late, plus SMS if the school opted in. */
   private async notifyAttendance(schoolSlug: string, rows: Array<{ studentId: string; status?: string; date: Date }>) {
     for (const r of rows) {
       if (r.status !== 'absent' && r.status !== 'late') continue;
@@ -2475,6 +2479,29 @@ export class StudentsService {
         body: `Your child was marked ${r.status} on ${r.date.toDateString()}.`, relatedEntityId: String(r.studentId),
       });
     }
+    // Not awaited: sending a class's worth of SMS must never slow down or
+    // fail the attendance save itself.
+    void this.sendAttendanceSms(schoolSlug, rows).catch((err) => this.logger.warn(`Attendance SMS failed: ${err?.message}`));
+  }
+
+  private async sendAttendanceSms(schoolSlug: string, rows: Array<{ studentId: string; status?: string; date: Date }>) {
+    if (!this.smsService) return;
+    const flagged = rows.filter((r) => r.status === 'absent' || r.status === 'late');
+    if (!flagged.length) return;
+    const ids = flagged.map((r) => String(r.studentId)).filter((id) => Types.ObjectId.isValid(id));
+    const [students, school] = await Promise.all([
+      this.studentModel.find({ _id: { $in: ids }, schoolSlug }).select('firstName lastName guardians').lean(),
+      this.schoolModel.findOne({ slug: schoolSlug }).select('name').lean(),
+    ]);
+    const byId = new Map(students.map((s: any) => [String(s._id), s]));
+    const items = flagged.flatMap((r) => {
+      const s: any = byId.get(String(r.studentId));
+      if (!s) return [];
+      const guardians: any[] = Array.isArray(s.guardians) ? s.guardians : [];
+      const g = guardians.find((x) => x.isPrimary && x.phone) || guardians.find((x) => x.phone);
+      return [{ studentId: String(r.studentId), studentName: [s.firstName, s.lastName].filter(Boolean).join(' '), phone: g?.phone, status: r.status!, date: r.date }];
+    });
+    await this.smsService.sendAttendanceAlerts(schoolSlug, (school as any)?.name, items);
   }
 
   async bulkMarkAttendance(dto: BulkAttendanceDto) {
