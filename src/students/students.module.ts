@@ -31,6 +31,7 @@ import { GroupInstitution, GroupInstitutionSchema } from '../organization/schema
 import { CalendarEvent, CalendarEventSchema } from '../school-calendar/schemas/calendar-event.schema';
 import { FeeStructure, FeeStructureSchema, StudentFeeAssignment, StudentFeeAssignmentSchema } from '../finance/schemas/finance.schema';
 import { FinanceModule } from '../finance/finance.module';
+import { EmailModule } from '../email/email.module';
 import { Family, FamilySchema } from '../families/schemas/family.schema';
 import { Syllabus, SyllabusSchema } from '../syllabus/schemas/syllabus.schema';
 import { LessonProgress, LessonProgressSchema } from '../syllabus/schemas/lesson-progress.schema';
@@ -47,6 +48,7 @@ import { Notification, NotificationSchema } from '../parent-portal/schemas/notif
     // instead of the Students module's own, never-populated StudentFee
     // collection - see getFeeStatement/collectFee in students.controller.ts.
     FinanceModule,
+    EmailModule, // SmsService for absence/late SMS alerts
     MongooseModule.forFeature([
       { name: Student.name, schema: StudentSchema },
       { name: Staff.name, schema: StaffSchema },
