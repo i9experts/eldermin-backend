@@ -108,7 +108,7 @@ export const TEACHER_MARKS_LOCKED_MESSAGE =
 // the Mark Sheet (admin's "Edit" action) is scored exactly the same way a
 // freshly bulk-entered one is - same percentage rounding, grade scale and
 // pass/fail cutoff, no drift between the two entry points.
-function computeMarkOutcome(obtainedMarks: number | undefined, isAbsent: boolean | undefined, isExempt: boolean | undefined, totalMarks: number, passingMarks: number) {
+export function computeMarkOutcome(obtainedMarks: number | undefined, isAbsent: boolean | undefined, isExempt: boolean | undefined, totalMarks: number, passingMarks: number) {
   if (isAbsent) return { percentage: undefined, grade_result: undefined, gpa: undefined, result: 'absent' };
   if (isExempt) return { percentage: undefined, grade_result: undefined, gpa: undefined, result: 'exempt' };
   if (obtainedMarks === undefined || obtainedMarks === null) return { percentage: undefined, grade_result: undefined, gpa: undefined, result: undefined };
