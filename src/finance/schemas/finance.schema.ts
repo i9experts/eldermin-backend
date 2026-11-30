@@ -253,6 +253,12 @@ export class Invoice {
   // me" marker, not a payment or a write-off, so the per-month billing
   // history and whatever's already posted to the ledger both stay intact.
   @Prop({ type: Types.ObjectId, ref: 'Invoice', default: null, index: true }) rolledForwardInto: Types.ObjectId | null;
+  // Data migration (see src/migration/): which import batch created this
+  // invoice, so a whole import can be undone, and what kind of record it is.
+  // 'opening_dues' = one balance brought forward from the previous system;
+  // 'fee_history' = a past month's challan with what was paid against it.
+  @Prop({ index: true, sparse: true }) importBatchId: string;
+  @Prop({ enum: ['opening_dues', 'fee_history'] }) migrationKind: string;
 }
 
 export const InvoiceSchema = SchemaFactory.createForClass(Invoice);
@@ -319,6 +325,8 @@ export class Payment {
   @Prop() exchangeRate: number;
   @Prop() baseCurrencyAmount: number;
   @Prop({ required: true, index: true }) schoolSlug: string;
+  // Set on a past payment imported from the previous system (see src/migration/).
+  @Prop({ index: true, sparse: true }) importBatchId: string;
 }
 
 export const PaymentSchema = SchemaFactory.createForClass(Payment);

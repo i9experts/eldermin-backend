@@ -3189,7 +3189,7 @@ export class FinanceService {
    * record that was never actually posted to the ledger (e.g. a draft fee
    * structure/invoice with no GL entry yet) simply has nothing to reverse -
    * this is a safe no-op in that case, exactly as the task calls for. */
-  private async reverseLedgerForSource(
+  async reverseLedgerForSource(
     schoolSlug: string, sourceType: string, sourceId: string, narration: string, postedBy?: string,
   ): Promise<number> {
     const originals = await this.journalModel.find({ schoolSlug, sourceType, sourceId }).lean();
@@ -4375,7 +4375,9 @@ export class FinanceService {
     // DB round-trips, easily timing out the request (the same class of
     // bug already found once before in the bulk student import).
     const existingInvoices = await this.invoiceModel
-      .find({ schoolSlug, month, academicYear, isDeleted: { $ne: true } },
+      // An imported opening balance is a brought-forward debt, not this
+      // month's challan - it must never make a student look "already billed".
+      .find({ schoolSlug, month, academicYear, isDeleted: { $ne: true }, migrationKind: { $ne: 'opening_dues' } },
         { studentId: 1, paidAmount: 1, status: 1, totalDiscount: 1, 'items.feeHead': 1 })
       .lean();
     const alreadyInvoiced = new Set(existingInvoices.map((inv: any) => String(inv.studentId)));

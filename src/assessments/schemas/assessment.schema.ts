@@ -269,6 +269,8 @@ export class MarkEntry {
 
   @Prop({ required: true, index: true }) schoolSlug: string;
   @Prop({ required: true }) academicYear: string;
+  // Set when this mark came from a data-migration import (see src/migration/).
+  @Prop({ index: true, sparse: true }) importBatchId: string;
 }
 
 export const MarkEntrySchema = SchemaFactory.createForClass(MarkEntry);
