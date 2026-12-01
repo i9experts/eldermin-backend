@@ -900,7 +900,10 @@ export class ParentPortalService {
 
   // ── Guardian context: the grades/campuses/ids this parent's children are in ──
   private async guardianScope(requestingUser: ScopedUser, schoolSlug: string) {
-    const ids = getGuardianStudentIds(requestingUser);
+    // A student's own login (student portal) is scoped to that one student.
+    const ids = isStudentUser(requestingUser)
+      ? [String((requestingUser as any).linkedStudentId || '')].filter(Boolean)
+      : getGuardianStudentIds(requestingUser);
     const kids = ids.length
       ? await this.studentModel.find({ _id: { $in: ids }, schoolSlug }).select('currentGrade currentSection campusId').lean()
       : [];
@@ -920,7 +923,7 @@ export class ParentPortalService {
     const { ids, grades, campusIds } = await this.guardianScope(requestingUser, schoolSlug);
     const userId = String((requestingUser as any)?.userId || '');
     const rows: any[] = await this.reportCardModel.db.collection('circulars')
-      .find({ schoolSlug, status: 'published', 'audience.roles': 'parent' })
+      .find({ schoolSlug, status: 'published', 'audience.roles': audienceRole(requestingUser) })
       .sort({ publishedAt: -1, createdAt: -1 }).limit(100).toArray();
 
     const reaches = (c: any) => {
@@ -962,7 +965,7 @@ export class ParentPortalService {
 
   async acknowledgeCircular(circularId: string, requestingUser: ScopedUser, schoolSlug: string, userName: string) {
     const userId = String((requestingUser as any)?.userId || '');
-    const circular = await this.reportCardModel.db.collection('circulars').findOne({ _id: new Types.ObjectId(circularId), schoolSlug, status: 'published', 'audience.roles': 'parent' });
+    const circular = await this.reportCardModel.db.collection('circulars').findOne({ _id: new Types.ObjectId(circularId), schoolSlug, status: 'published', 'audience.roles': audienceRole(requestingUser) });
     if (!circular) throw new NotFoundException('Circular not found');
     await this.reportCardModel.db.collection('circular_acknowledgments').updateOne(
       { circularId: circular._id, userId: new Types.ObjectId(userId) },
@@ -1020,7 +1023,7 @@ export class ParentPortalService {
 
     // Legacy campus-module events, still shown if any exist for parents.
     const legacy = await this.eventModel.find({
-      schoolSlug, audience: { $in: ['all', 'parents'] }, status: { $ne: 'cancelled' },
+      schoolSlug, audience: { $in: ['all', isStudentUser(requestingUser) ? 'students' : 'parents'] }, status: { $ne: 'cancelled' },
       startDate: { $gte: from, $lte: to },
     }).lean();
 
@@ -1421,4 +1424,14 @@ export class ParentPortalService {
       });
     } catch { /* best effort */ }
   }
+}
+
+/** A student's own login (student portal), as opposed to a parent's. */
+export function isStudentUser(user: any): boolean {
+  return (user?.role || user?.primaryRole) === 'student';
+}
+
+/** Circulars are addressed by role: students read the ones sent to students, parents the ones sent to parents. */
+function audienceRole(user: any): 'student' | 'parent' {
+  return isStudentUser(user) ? 'student' : 'parent';
 }

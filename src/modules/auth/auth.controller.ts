@@ -1,7 +1,7 @@
 import { Controller, Post, Patch, Get, Body, Request, HttpCode, HttpStatus, UseInterceptors, UploadedFile } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { AuthService } from './auth.service';
-import { IsEmail, IsString, IsOptional, MinLength } from 'class-validator';
+import { IsEmail, IsString, IsOptional, MinLength, MaxLength } from 'class-validator';
 import { Public, AllowNonStaff } from '../../auth/decorators';
 
 class LoginDto {
@@ -10,6 +10,12 @@ class LoginDto {
   @IsOptional()
   @IsString()
   slug?: string;
+}
+
+class StudentLoginDto {
+  @IsString() @MinLength(2) @MaxLength(60) schoolCode: string;
+  @IsString() @MinLength(1) @MaxLength(60) studentId: string;
+  @IsString() @MinLength(6) @MaxLength(100) password: string;
 }
 
 class ForgotPasswordDto {
@@ -41,6 +47,14 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto.email, dto.password, dto.slug);
+  }
+
+  /** Students sign in with school code + Student ID (GR / admission no.) instead of an email. */
+  @Public()
+  @Post('student-login')
+  @HttpCode(HttpStatus.OK)
+  studentLogin(@Body() dto: StudentLoginDto) {
+    return this.authService.loginStudent(dto.schoolCode, dto.studentId, dto.password);
   }
 
   @Public()
