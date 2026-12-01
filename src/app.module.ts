@@ -9,6 +9,7 @@ import { AuthModule } from './modules/auth/auth.module';
 import { OrganizationModule } from './organization/organization.module';
 import { HrModule } from './modules/hr/hr.module';
 import { FinanceModule } from './finance/finance.module';
+import { StudentPortalModule } from './student-portal/student-portal.module';
 import { PromotionModule } from './promotion/promotion.module';
 import { DocumentsModule } from './documents/documents.module';
 import { ProcurementModule } from './procurement/procurement.module';
@@ -90,6 +91,7 @@ import { idMatchConnectionFactory, IdMatchSelfTest } from './common/utils/id-mat
     OrganizationModule,
     HrModule,
     FinanceModule,
+    StudentPortalModule,
     PromotionModule,
     AccountingIntegrationsModule,
     SchoolCalendarModule,

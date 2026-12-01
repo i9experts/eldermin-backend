@@ -93,6 +93,12 @@ export class User {
   @Prop({ type: Types.ObjectId, ref: 'Student', default: null })
   linkedStudentId: Types.ObjectId | null;
 
+  // Sign-in name for accounts without a real email - student logins use
+  // their GR / admission number here plus the school code (see
+  // AuthService.loginStudent). Unset for everyone else.
+  @Prop({ lowercase: true, trim: true })
+  username?: string;
+
   // ── Session revocation (S3) ── absent == 0. Tokens carry the value as claim `tv`; the JWT
   // strategy rejects a token whose tv differs. Bumped on deactivation, demotion, reactivation,
   // password reset and 'sign out everywhere'.
@@ -122,4 +128,6 @@ export class User {
 
 export const UserSchema = SchemaFactory.createForClass(User);
 UserSchema.index({ tenantId: 1, email: 1 }, { unique: true });
+UserSchema.index({ tenantId: 1, username: 1 }, { unique: true, partialFilterExpression: { username: { $type: 'string' } } });
+UserSchema.index({ linkedStudentId: 1 }, { sparse: true });
 UserSchema.index({ phone: 1 }, { sparse: true });

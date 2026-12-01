@@ -154,6 +154,44 @@ export class AuthService {
     const valid = await bcrypt.compare(password, hash);
     if (!valid) throw new UnauthorizedException('Invalid credentials');
 
+    return this.issueLoginSession(user, slug);
+  }
+
+  /**
+   * Student sign-in: school code (the tenant slug) + Student ID (their GR
+   * / admission number, however it's typed) + password. Students rarely
+   * have an email, so their accounts use `username` instead; see
+   * StudentLoginsService for how those accounts are created.
+   */
+  async loginStudent(schoolCode: string, studentLogin: string, password: string) {
+    const tenant: any = await this.tenantModel.findOne({ slug: String(schoolCode || '').toLowerCase().trim() }).lean();
+    const username = normalizeStudentUsername(studentLogin);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const user: any = tenant && username
+      ? await this.userModel.findOne({ tenantId: tenant._id, username, primaryRole: 'student', isActive: true }).lean()
+      : null;
+    if (!user) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH); // same timing as a wrong password
+      throw new UnauthorizedException('Invalid school code, Student ID or password');
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash || '');
+    if (!valid) throw new UnauthorizedException('Invalid school code, Student ID or password');
+    // A student who has left (graduated, transferred...) can't sign in, even if nobody disabled the login.
+    const student: any = user.linkedStudentId
+      ? await this.userModel.db.collection('students').findOne({ _id: user.linkedStudentId }, { projection: { status: 1 } })
+      : null;
+    if (!student || student.status !== 'active') throw new UnauthorizedException('This student account is no longer active. Please contact the school.');
+    return this.issueLoginSession(user, tenant.slug);
+  }
+
+  /**
+   * Everything after the credential check: tenant resolution, scope
+   * fields, permissions and the signed session. Shared by email login and
+   * student (school code + Student ID) login, so both issue identical
+   * sessions.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async issueLoginSession(user: any, slug?: string) {
     const role = user.primaryRole || user.role;
 
     // Eldermin Partner Network — Reseller Portal v1. A reseller_admin/
@@ -480,4 +518,9 @@ export class AuthService {
     if (!user) throw new UnauthorizedException('User not found');
     return user;
   }
+}
+
+/** Student IDs match however they're typed: "GR-0012", "gr 0012" and "gr0012" are the same login. */
+export function normalizeStudentUsername(raw: any): string {
+  return String(raw ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 40);
 }
