@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
@@ -62,6 +62,8 @@ import { Student, StudentDocument } from '../students/schemas/student.schema';
 import { Family, FamilyDocument } from '../families/schemas/family.schema';
 import { Campus, CampusDocument, Grade, GradeDocument, Department, DepartmentDocument } from '../organization/schemas/organization.schema';
 import { resolveCampusScope, ScopedUser } from '../auth/scope.util';
+import { StudentTransport, StudentTransportDocument, HostelAllocation, HostelAllocationDocument } from '../campus/campus.schema';
+import { buildCampusCharges, billingMonthRange, campusChargeTotal, CampusChargeLine } from './campus-charges.util';
 
 const paged = (page = 1, limit = 20) => ({ skip: (page - 1) * limit, limit });
 
@@ -125,7 +127,40 @@ export class FinanceService {
     @InjectModel(TermsTemplate.name) private termsTemplateModel: Model<TermsTemplateDocument>,
     @InjectModel(PaymentGatewayConfig.name) private paymentGatewayConfigModel: Model<PaymentGatewayConfigDocument>,
     @InjectModel(PaymentVoucher.name) private voucherModel: Model<PaymentVoucherDocument>,
+    // Optional and last so existing positional test constructions keep
+    // compiling - transport/hostel billing is simply skipped without them.
+    @Optional() @InjectModel(StudentTransport.name) private studentTransportModel?: Model<StudentTransportDocument>,
+    @Optional() @InjectModel(HostelAllocation.name) private hostelAllocationModel?: Model<HostelAllocationDocument>,
   ) {}
+
+  /**
+   * Transport and hostel lines for each student in a billing month, from
+   * their bus-route and hostel-bed allocations (see campus-charges.util.ts).
+   */
+  async loadCampusCharges(schoolSlug: string, studentIds: any[], month: string): Promise<Map<string, CampusChargeLine[]>> {
+    const range = billingMonthRange(month);
+    if (!range || studentIds.length === 0) return new Map();
+    const ids = studentIds.map((id) => { try { return new Types.ObjectId(String(id)); } catch { return null; } }).filter(Boolean);
+    const [transport, hostel] = await Promise.all([
+      this.studentTransportModel
+        ? this.studentTransportModel.find({
+          schoolSlug, studentId: { $in: ids },
+          $and: [
+            { $or: [{ startDate: { $lte: range.end } }, { startDate: null }] },
+            { $or: [{ isActive: true }, { endDate: { $gte: range.start } }] },
+          ],
+        }, { studentId: 1, routeName: 1, serviceType: 1, monthlyFee: 1, isActive: 1, startDate: 1, endDate: 1 }).lean()
+        : Promise.resolve([]),
+      this.hostelAllocationModel
+        ? this.hostelAllocationModel.find({
+          schoolSlug, studentId: { $in: ids },
+          checkInDate: { $lte: range.end },
+          $or: [{ status: { $ne: 'checked_out' } }, { checkOutDate: { $gte: range.start } }],
+        }, { studentId: 1, blockName: 1, roomNumber: 1, monthlyFee: 1, status: 1, checkInDate: 1, checkOutDate: 1 }).lean()
+        : Promise.resolve([]),
+    ]);
+    return buildCampusCharges(month, transport as any[], hostel as any[]);
+  }
 
   // ── Dashboard ───────────────────────────────────────────
   async getDashboard(schoolSlug: string, academicYear?: string) {
@@ -1363,10 +1398,22 @@ export class FinanceService {
       // keep the tax, it's a pass-through liability — so revenue is
       // recognized net of tax while AR is debited for the tax-inclusive total.
       const revenueAmount = Math.round((postTotal - taxAmount) * 100) / 100;
+      const partner = { partnerType: 'student', partnerId: String(invoice.studentId || ''), partnerName: invoice.studentName, costCenterName: invoice.campus };
+      // Transport lines on a fee challan are recognised as Transport Fee
+      // Revenue (4200) rather than folded into tuition. Base-currency
+      // invoices only - a foreign-currency invoice posts as before.
+      const transportRevenue = !isForeign && invoice.type !== 'transport'
+        ? Math.min(revenueAmount, Math.round((invoice.items || [])
+          .filter((it: any) => it?.feeHead === 'transport')
+          .reduce((sum: number, it: any) => sum + (Number(it.netAmount ?? it.amount) || 0), 0) * 100) / 100)
+        : 0;
       const lines: any[] = [
-        { accountCode: '1200', debit: postTotal, partnerType: 'student', partnerId: String(invoice.studentId || ''), partnerName: invoice.studentName, costCenterName: invoice.campus },
-        { accountCode: this.mapInvoiceTypeToRevenueAccount(invoice.type), credit: revenueAmount, partnerType: 'student', partnerId: String(invoice.studentId || ''), partnerName: invoice.studentName, costCenterName: invoice.campus },
+        { accountCode: '1200', debit: postTotal, ...partner },
       ];
+      if (revenueAmount - transportRevenue > 0 || transportRevenue <= 0) {
+        lines.push({ accountCode: this.mapInvoiceTypeToRevenueAccount(invoice.type), credit: Math.round((revenueAmount - transportRevenue) * 100) / 100, ...partner });
+      }
+      if (transportRevenue > 0) lines.push({ accountCode: '4200', credit: transportRevenue, ...partner });
       if (taxAmount > 0) {
         lines.push({
           accountCode: taxTemplate?.accountCode || '2400',
@@ -4376,7 +4423,7 @@ export class FinanceService {
     // bug already found once before in the bulk student import).
     const existingInvoices = await this.invoiceModel
       .find({ schoolSlug, month, academicYear, isDeleted: { $ne: true } },
-        { studentId: 1, paidAmount: 1, status: 1, totalDiscount: 1, 'items.feeHead': 1 })
+        { studentId: 1, paidAmount: 1, status: 1, totalDiscount: 1, 'items.feeHead': 1, 'items.netAmount': 1, 'items.amount': 1 })
       .lean();
     const alreadyInvoiced = new Set(existingInvoices.map((inv: any) => String(inv.studentId)));
     const existingInvoiceByStudent = new Map(existingInvoices.map((inv: any) => [String(inv.studentId), inv]));
@@ -4443,6 +4490,9 @@ export class FinanceService {
         }
       }
     }
+
+    // Bus-route and hostel-bed fees for this month, batched once for the run.
+    const campusChargesByStudent = await this.loadCampusCharges(schoolSlug, students.map((s: any) => s._id), month);
 
     let created = 0, skippedAlreadyBilled = 0, skippedNoMatch = 0, skippedAmbiguousMatch = 0, discountsSynced = 0;
     const errors: string[] = [];
@@ -4638,6 +4688,12 @@ export class FinanceService {
           }
         }
 
+        // Transport and hostel fees bill alongside the class fee structure,
+        // before tax/arrears so they are taxed and totalled like any other
+        // fee head. No discounts apply to them.
+        const campusCharges = campusChargesByStudent.get(String(student._id)) || [];
+        items.push(...campusCharges);
+
         const subtotal = items.reduce((a, i) => a + i.amount, 0);
         const totalDiscount = items.reduce((a, i) => a + i.discount, 0);
         const netBeforeTax = subtotal - totalDiscount;
@@ -4680,7 +4736,11 @@ export class FinanceService {
           // alone exactly like the old skip behaviour.
           const alreadyHasArrearsLine = (existingInvoiceForStudent!.items || []).some((it: any) => it.feeHead === 'arrears');
           const arrearsNowApply = arrears > 0 && !alreadyHasArrearsLine;
-          if (!discountActuallyChanged(totalDiscount, existingInvoiceForStudent!.totalDiscount || 0) && !arrearsNowApply) {
+          // A bus seat or hostel bed allocated (or removed, or re-priced)
+          // after the challan was generated - picked up by re-running
+          // Generate, same as a late discount.
+          const campusChargesChanged = campusChargeTotal(existingInvoiceForStudent!.items) !== campusChargeTotal(campusCharges);
+          if (!discountActuallyChanged(totalDiscount, existingInvoiceForStudent!.totalDiscount || 0) && !arrearsNowApply && !campusChargesChanged) {
             skippedAlreadyBilled++;
             continue;
           }
@@ -4693,7 +4753,7 @@ export class FinanceService {
           // (see reverseLedgerForSource/reversePayment convention).
           await this.reverseLedgerForSource(
             schoolSlug, 'fee_invoice', String(invoiceDoc._id),
-            `Invoice ${invoiceDoc.invoiceNumber} resynced - ${arrearsNowApply ? 'arrears carried forward' : 'discount/scholarship assigned after original generation'}`,
+            `Invoice ${invoiceDoc.invoiceNumber} resynced - ${arrearsNowApply ? 'arrears carried forward' : campusChargesChanged ? 'transport/hostel fee changed after original generation' : 'discount/scholarship assigned after original generation'}`,
             createdBy,
           );
           invoiceDoc.items = items as any;

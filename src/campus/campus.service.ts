@@ -190,7 +190,14 @@ export class CampusService {
   }
 
   async updateRoute(id: string, schoolSlug: string, data: any) {
-    return this.routeModel.findOneAndUpdate({ _id: id, schoolSlug }, { $set: data }, { new: true });
+    // Never let the request body move a route to another tenant or
+    // overwrite the totalStudents counter (kept by allocate/remove) - the
+    // body used to be applied as-is.
+    const { schoolSlug: _s, _id: _i, code: _c, totalStudents: _t, ...editable } = data || {};
+    if (editable.monthlyFee !== undefined) editable.monthlyFee = Math.max(0, Number(editable.monthlyFee) || 0);
+    const route = await this.routeModel.findOneAndUpdate({ _id: id, schoolSlug }, { $set: editable }, { new: true });
+    if (!route) throw new NotFoundException('Route not found');
+    return route;
   }
 
   async getRouteStudents(routeId: string, schoolSlug: string) {
@@ -210,7 +217,18 @@ export class CampusService {
       { studentId: new Types.ObjectId(data.studentId), schoolSlug: data.schoolSlug, isActive: true },
       { $set: { isActive: false, endDate: new Date() } },
     );
-    const allocation = new this.studentTransportModel({ ...data, startDate: new Date() });
+    // The fee defaults to the route's monthly fee so a student allocated
+    // without an explicit amount is still billed on their monthly invoice
+    // (an explicit 0 is kept - that is a deliberate waiver).
+    const monthlyFee = data.monthlyFee === undefined || data.monthlyFee === null || data.monthlyFee === ''
+      ? (route.monthlyFee || 0)
+      : Math.max(0, Number(data.monthlyFee) || 0);
+    const allocation = new this.studentTransportModel({
+      ...data,
+      routeName: data.routeName || route.name,
+      monthlyFee,
+      startDate: new Date(),
+    });
     const saved = await allocation.save();
     await this.routeModel.updateOne({ _id: data.routeId, schoolSlug: data.schoolSlug }, { $inc: { totalStudents: 1 } });
     // Reassigning a student to a new route must also release their seat on
@@ -249,11 +267,19 @@ export class CampusService {
     // belong to this tenant (a dangling/cross-tenant reference that would
     // otherwise only surface later, confusingly, when allocateHostel's own
     // block lookup fails).
-    if (data.blockId) {
-      const block = await this.blockModel.findOne({ _id: data.blockId, schoolSlug: data.schoolSlug });
-      if (!block) throw new NotFoundException('Block not found');
-    }
-    return new this.roomModel(data).save();
+    if (!data.blockId) throw new BadRequestException('blockId is required');
+    const block = await this.blockModel.findOne({ _id: data.blockId, schoolSlug: data.schoolSlug });
+    if (!block) throw new NotFoundException('Block not found');
+    const capacity = Math.max(1, Number(data.capacity) || 0);
+    const saved = await new this.roomModel({ ...data, capacity, blockName: data.blockName || block.name }).save();
+    // Keep the block's room/bed totals in step - these drive the Hostel
+    // tab's "Total Beds" / "Available" figures and occupancy bars, and were
+    // previously never updated, so a block always showed 0 beds.
+    await this.blockModel.updateOne(
+      { _id: data.blockId, schoolSlug: data.schoolSlug },
+      { $inc: { totalRooms: 1, totalBeds: capacity } },
+    );
+    return saved;
   }
 
   async getRooms(schoolSlug: string, query: any) {
@@ -287,8 +313,14 @@ export class CampusService {
       });
       if (bedTaken) throw new BadRequestException(`Bed ${data.bedNumber} in this room is already occupied`);
     }
+    const monthlyFee = data.monthlyFee === undefined || data.monthlyFee === null || data.monthlyFee === ''
+      ? (room.monthlyFee || 0)
+      : Math.max(0, Number(data.monthlyFee) || 0);
     const alloc = new this.allocationModel({
       ...data,
+      blockName: data.blockName || block.name,
+      roomNumber: data.roomNumber || room.roomNumber,
+      monthlyFee,
       checkInDate: new Date(data.checkInDate || Date.now()),
     });
     await alloc.save();
@@ -308,8 +340,9 @@ export class CampusService {
     // allocation to a different room/block is a transfer (would need to
     // reverse the old room/block counters and apply new ones), not a plain
     // edit, and isn't supported by this endpoint.
-    const { status, bedNumber, notes, guardianName, guardianPhone, emergencyContact, dietaryRequirements } = dto;
+    const { status, bedNumber, notes, guardianName, guardianPhone, emergencyContact, dietaryRequirements, monthlyFee } = dto;
     const $set: any = {};
+    if (monthlyFee !== undefined && monthlyFee !== null && monthlyFee !== '') $set.monthlyFee = Math.max(0, Number(monthlyFee) || 0);
     if (status !== undefined) $set.status = status;
     if (bedNumber !== undefined) $set.bedNumber = bedNumber;
     if (notes !== undefined) $set.notes = notes;
