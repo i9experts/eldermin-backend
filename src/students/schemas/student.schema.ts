@@ -21,6 +21,9 @@ export class Guardian {
   @Prop() monthlyIncome: number;
   @Prop({ default: false }) isPrimary: boolean;
   @Prop({ default: true }) isEmergencyContact: boolean;
+  // Set when this guardian was added by a data-migration import, so that
+  // import can be undone (see src/migration/).
+  @Prop() importBatchId: string;
 }
 export const GuardianSchema = SchemaFactory.createForClass(Guardian);
 

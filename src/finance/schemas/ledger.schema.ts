@@ -154,7 +154,7 @@ export class JournalEntry {
   // Payment/Receipt Voucher feature (see voucher.schema.ts). A 'transfer'
   // paymentType voucher also uses 'payment_voucher' (no separate value —
   // it's still a single-account-pair movement, no different in shape).
-  @Prop({ enum: ['fee_invoice', 'fee_payment', 'expense', 'payroll', 'expense_claim', 'advance', 'vendor_bill', 'vendor_payment', 'manual', 'year_end_closing', 'payment_voucher', 'receipt_voucher'], required: true })
+  @Prop({ enum: ['fee_invoice', 'fee_payment', 'expense', 'payroll', 'expense_claim', 'advance', 'vendor_bill', 'vendor_payment', 'manual', 'year_end_closing', 'payment_voucher', 'receipt_voucher', 'migration'], required: true })
   sourceType: string;
   @Prop() sourceId: string;
   @Prop({ type: [JournalLineSchema], default: [] }) lines: JournalLine[];

@@ -249,6 +249,8 @@ export class Staff {
   // regardless of any specific cluster assignment above.
   @Prop({ default: false })
   isBoardLevel: boolean;
+  // Set when this staff record came from a data-migration import (see src/migration/).
+  @Prop({ index: true, sparse: true }) importBatchId: string;
 }
 
 export const StaffSchema = SchemaFactory.createForClass(Staff);
