@@ -87,3 +87,22 @@ export function sectionMatcher(section: unknown): RegExp {
   const n = normalizeSectionName(section);
   return new RegExp(`^\\s*(?:(?:grade|class|standard|std|g)[\\s\\-_.]*\\d+[\\s\\-_.]*)?(?:(?:section|sec)[\\s\\-_.:]+)?${escapeRe(n)}\\s*$`, 'i');
 }
+
+/**
+ * Mongo `$or` clause: "for this student's section, or for the whole grade".
+ * A whole-grade record can store its section as missing, null OR an empty
+ * string - the web forms send "" when "Section (optional)" is left blank -
+ * so all three must count. Matching only missing/null hid every blank-
+ * section syllabus (and homework / diary / lesson plan) from parents and
+ * students.
+ */
+export function sectionOrWholeGrade(section: unknown, field = 'sectionName'): { $or: Record<string, any>[] } {
+  return {
+    $or: [
+      { [field]: sectionMatcher(section) },
+      { [field]: { $exists: false } },
+      { [field]: null },
+      { [field]: /^\s*$/ },
+    ],
+  };
+}

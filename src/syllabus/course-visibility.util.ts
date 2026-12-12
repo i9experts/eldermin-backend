@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { gradeMatcher, sectionMatcher } from '../common/utils/class-match.util';
+import { gradeMatcher, sectionOrWholeGrade } from '../common/utils/class-match.util';
 
 // ============================================================
 // COURSE VISIBILITY — LMS Phase 1
@@ -27,7 +27,7 @@ export function buildCourseVisibilityFilter(
     tenantId, gradeLevel: gradeMatcher(student.currentGrade), publishedToStudents: true,
     enrollmentMode: { $ne: 'manual' },
     $and: [
-      { $or: [{ sectionName: sectionMatcher(student.currentSection) }, { sectionName: { $exists: false } }, { sectionName: null }] },
+      sectionOrWholeGrade(student.currentSection),
     ],
   };
   if (student.campusId) autoFilter.$and.push({ $or: [{ campusId: new Types.ObjectId(student.campusId) }, { campusId: null }] });

@@ -4,7 +4,7 @@ import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcryptjs';
 import { assertStudentAccess, getGuardianStudentIds, ScopedUser } from '../auth/scope.util';
 import { notifyGuardiansOfStudents } from '../common/utils/notify-guardians.util';
-import { sameGrade, sameSection, gradeMatcher, sectionMatcher } from '../common/utils/class-match.util';
+import { sameGrade, sameSection, gradeMatcher, sectionMatcher, sectionOrWholeGrade } from '../common/utils/class-match.util';
 import { idForms } from '../common/utils/id-forms.util';
 import { UserRole } from '../auth/roles.enum';
 import { UploadService } from '../upload/upload.service';
@@ -269,7 +269,7 @@ export class ParentPortalService {
     const filter: any = {
       tenantId, gradeLevel: gradeMatcher((student as any).currentGrade), status: { $ne: 'draft' },
       $and: [
-        { $or: [{ sectionName: sectionMatcher((student as any).currentSection) }, { sectionName: { $exists: false } }, { sectionName: null }] },
+        sectionOrWholeGrade((student as any).currentSection),
       ],
     };
     // A student's own campusId is the source of truth for scoping this,
@@ -343,7 +343,7 @@ export class ParentPortalService {
     const filter: any = {
       tenantId, gradeLevel: gradeMatcher((student as any).currentGrade), shared: true,
       $and: [
-        { $or: [{ sectionName: sectionMatcher((student as any).currentSection) }, { sectionName: { $exists: false } }, { sectionName: null }] },
+        sectionOrWholeGrade((student as any).currentSection),
       ],
     };
     if ((student as any).campusId) filter.$and.push({ $or: [{ campusId: new Types.ObjectId((student as any).campusId) }, { campusId: null }] });
@@ -383,7 +383,7 @@ export class ParentPortalService {
     // than pulling in that module's whole dependency graph.
     const plans = await this.reportCardModel.db.collection('lessonPlans').find({
       tenantId: new Types.ObjectId(tenantId), gradeLevel: gradeMatcher((student as any).currentGrade),
-      $or: [{ sectionName: sectionMatcher((student as any).currentSection) }, { sectionName: { $exists: false } }, { sectionName: null }],
+      ...sectionOrWholeGrade((student as any).currentSection),
       status: 'approved', resources: { $exists: true, $ne: [] },
     }).sort({ planDate: -1 }).limit(50).toArray();
     return plans.map((p: any) => ({
@@ -448,6 +448,29 @@ export class ParentPortalService {
         units,
       };
     }).filter((c: any) => c.totalLessons > 0); // a published syllabus with no lessons yet has nothing to show
+  }
+
+  // ── Syllabus coverage ─────────────────────────────────────────
+  // Every syllabus published for this child's class, with what the
+  // teacher has covered so far - topic by topic, with dates. Unlike
+  // getMyCourses (online lessons and the child's own progress through
+  // them) this needs no lesson content at all: a syllabus that is only
+  // units and topics is exactly what most schools publish. Teacher-only
+  // fields (notes, who ticked it) are left out.
+  async getSyllabus(studentId: string, requestingUser: ScopedUser, tenantId: string, schoolSlug: string) {
+    assertStudentAccess(requestingUser, studentId);
+    const student = await this.studentModel.findOne({ _id: studentId, schoolSlug }).select('currentGrade currentSection campusId').lean();
+    if (!student) throw new NotFoundException('Student not found');
+
+    const enrolledSyllabusIds = await this.enrollmentModel
+      .find({ tenantId, studentId: new Types.ObjectId(studentId), status: 'active' })
+      .distinct('syllabusId');
+    const syllabi = await this.syllabusModel
+      .find(buildCourseVisibilityFilter(tenantId, student as any, enrolledSyllabusIds))
+      .select('subjectName teacherName academicYearLabel term gradeLevel sectionName publishedAt trackStatus units')
+      .sort({ subjectName: 1 })
+      .lean();
+    return syllabi.map((s: any) => syllabusCoverageView(s));
   }
 
   // ── LMS Phase 0: "My Learning" hub ──────────────────────────────
@@ -1434,4 +1457,63 @@ export function isStudentUser(user: any): boolean {
 /** Circulars are addressed by role: students read the ones sent to students, parents the ones sent to parents. */
 function audienceRole(user: any): 'student' | 'parent' {
   return isStudentUser(user) ? 'student' : 'parent';
+}
+
+/**
+ * Parent/student-facing shape of one syllabus. Counts follow the same rule
+ * as SyllabusService.computeRollup (a topic with sub-topics counts each
+ * sub-topic; otherwise the topic itself), recomputed here from the topics
+ * so the numbers always agree with the ticks shown under them.
+ */
+export function syllabusCoverageView(s: any) {
+  let total = 0;
+  let covered = 0;
+  let lastCoveredAt: Date | null = null;
+  const seen = (d: any) => {
+    if (!d) return;
+    const t = new Date(d);
+    if (!isNaN(t.getTime()) && (!lastCoveredAt || t > lastCoveredAt)) lastCoveredAt = t;
+  };
+  const units = (s.units || []).map((u: any) => {
+    let uTotal = 0;
+    let uCovered = 0;
+    const topics = (u.topics || []).map((t: any) => {
+      const subTopics = (t.subTopics || []).map((st: any) => ({
+        subTopicNo: st.subTopicNo, subTopicName: st.subTopicName,
+        isCovered: !!st.isCovered, coveredDate: st.isCovered ? st.coveredDate || null : null,
+      }));
+      if (subTopics.length) {
+        uTotal += subTopics.length;
+        uCovered += subTopics.filter((x: any) => x.isCovered).length;
+        subTopics.forEach((x: any) => x.isCovered && seen(x.coveredDate));
+      } else {
+        uTotal += 1;
+        if (t.isCovered) uCovered += 1;
+      }
+      if (t.isCovered) seen(t.coveredDate);
+      return {
+        topicNo: t.topicNo, topicName: t.topicName,
+        pageFrom: t.pageFrom ?? null, pageTo: t.pageTo ?? null,
+        isCovered: !!t.isCovered, coveredDate: t.isCovered ? t.coveredDate || null : null,
+        subTopics,
+      };
+    });
+    total += uTotal;
+    covered += uCovered;
+    return { unitNo: u.unitNo, unitName: u.unitName, totalTopics: uTotal, coveredTopics: uCovered, topics };
+  });
+  const coveragePct = total > 0 ? Math.round((covered / total) * 100) : 0;
+  // 'behind' is a time-aware judgement the school's tracking sets; keep it.
+  // Otherwise derive from the counts so a stale stored status can't
+  // contradict the percentage beside it.
+  const trackStatus = s.trackStatus === 'behind' && coveragePct < 100
+    ? 'behind'
+    : coveragePct === 100 ? 'completed' : coveragePct > 0 ? 'on_track' : 'not_started';
+  return {
+    syllabusId: s._id, subjectName: s.subjectName, teacherName: s.teacherName || null,
+    academicYearLabel: s.academicYearLabel || null, term: s.term || null,
+    gradeLevel: s.gradeLevel, sectionName: s.sectionName || null, publishedAt: s.publishedAt || null,
+    totalTopics: total, coveredTopics: covered, coveragePct, trackStatus,
+    lastCoveredAt, units,
+  };
 }
