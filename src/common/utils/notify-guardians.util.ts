@@ -3,7 +3,7 @@ import { idMatchIn } from './id-match.util';
 
 export interface GuardianNotice {
   schoolSlug: string;
-  type: 'circular' | 'consent' | 'leave_decision' | 'fee_due' | 'homework' | 'result' | 'behaviour' | 'message' | 'ptm' | 'diary' | 'other';
+  type: 'circular' | 'consent' | 'leave_decision' | 'fee_due' | 'homework' | 'result' | 'behaviour' | 'message' | 'ptm' | 'diary' | 'syllabus' | 'other';
   title: string;
   body: string;
   relatedEntityId?: string;

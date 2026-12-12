@@ -3,6 +3,8 @@ import { TEACHING_ADMIN_ROLES } from '../auth/role-sets';
 import { InjectModel } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
 import { Model, Types } from 'mongoose';
+import { notifyGuardiansOfStudents, schoolSlugForTenant } from '../common/utils/notify-guardians.util';
+import { gradeMatcher, sectionMatcher } from '../common/utils/class-match.util';
 import * as XLSX from 'xlsx';
 import { Syllabus, SyllabusDocument } from './schemas/syllabus.schema';
 import { SloTemplate, SloTemplateDocument } from './schemas/slo-template.schema';
@@ -165,6 +167,9 @@ export class SyllabusService {
       const me = await this.teacherIdentity(requestingUser!);
       payload.teacherId = normaliseTeacherIdForWrite(me, (dto as any).teacherId, 'You can only create a syllabus for yourself');
     }
+    // "Section (optional)" left blank arrives as "" - store it as no
+    // section (= the whole grade), the same as every reader expects.
+    if (isBlankSection(payload.sectionName)) delete payload.sectionName;
     const syllabus = new this.syllabusModel(payload);
     return syllabus.save();
   }
@@ -242,7 +247,16 @@ export class SyllabusService {
       Object.assign(update, this.computeRollup(update.units));
     }
 
-    const updated = await this.syllabusModel.findOneAndUpdate({ _id: id, tenantId }, { $set: update }, { new: true });
+    const unset: Record<string, ''> = {};
+    if ('sectionName' in update && isBlankSection(update.sectionName)) {
+      delete update.sectionName;
+      unset.sectionName = '';
+    }
+    const updated = await this.syllabusModel.findOneAndUpdate(
+      { _id: id, tenantId },
+      Object.keys(unset).length ? { $set: update, $unset: unset } : { $set: update },
+      { new: true },
+    );
     return updated;
   }
 
@@ -335,10 +349,42 @@ export class SyllabusService {
     const syllabus = await this.syllabusModel.findOneAndUpdate(
       { _id: id, tenantId },
       { $set: { publishedToStudents: published, publishedAt: published ? new Date() : undefined, publishedBy: published ? publishedBy : undefined } },
-      { new: true },
+      { new: false },
     );
     if (!syllabus) throw new NotFoundException('Syllabus not found');
+    const wasPublished = !!(syllabus as any).publishedToStudents;
+    (syllabus as any).publishedToStudents = published;
+    (syllabus as any).publishedAt = published ? new Date() : undefined;
+    (syllabus as any).publishedBy = published ? publishedBy : undefined;
+    // Tell the class's parents the first time it goes out (not on every
+    // re-publish click). Best-effort: never fails the publish itself.
+    if (published && !wasPublished) await this.notifyParentsSyllabusPublished(syllabus as any);
     return syllabus;
+  }
+
+  /** In-app notification to the parents of every active student who can now see this syllabus. */
+  private async notifyParentsSyllabusPublished(s: any): Promise<number> {
+    try {
+      const db = this.syllabusModel.db;
+      const schoolSlug = await schoolSlugForTenant(db, s.tenantId);
+      if (!schoolSlug) return 0;
+      let studentIds: any[];
+      if (s.enrollmentMode === 'manual') {
+        studentIds = await this.enrollmentModel.find({ tenantId: s.tenantId, syllabusId: s._id, status: 'active' }).distinct('studentId');
+      } else {
+        const filter: any = { schoolSlug, status: 'active', currentGrade: gradeMatcher(s.gradeLevel) };
+        if (!isBlankSection(s.sectionName)) filter.currentSection = sectionMatcher(s.sectionName);
+        if (s.campusId) filter.campusId = String(s.campusId);
+        studentIds = (await this.studentModel.find(filter).select('_id').lean()).map((x: any) => x._id);
+      }
+      return await notifyGuardiansOfStudents(db, studentIds, {
+        schoolSlug, type: 'syllabus', relatedEntityId: String(s._id),
+        title: `${s.subjectName} syllabus is now available`,
+        body: `See the topics for ${s.subjectName}${s.term ? ` (${s.term})` : ''} and track what has been covered in class.`,
+      });
+    } catch {
+      return 0;
+    }
   }
 
   // ── LMS Phase 1: explicit enrollment ────────────────────────────
@@ -825,4 +871,8 @@ The four percentages must sum to exactly 100. Base the reasoning on real, sensib
       lastTrackedAt: s.lastTrackedAt,
     }));
   }
+}
+
+function isBlankSection(v: unknown): boolean {
+  return v === null || (typeof v === 'string' && !v.trim());
 }

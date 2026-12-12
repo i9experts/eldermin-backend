@@ -56,6 +56,9 @@ export class StudentPortalController {
   @Get('my-learning')
   myLearning(@Request() req: any) { const c = this.ctx(req); return this.service.getMyLearning(c.studentId, c.user, c.tenantId, c.schoolSlug); }
 
+  @Get('syllabus')
+  syllabus(@Request() req: any) { const c = this.ctx(req); return this.service.getSyllabus(c.studentId, c.user, c.tenantId, c.schoolSlug); }
+
   @Get('courses')
   courses(@Request() req: any) { const c = this.ctx(req); return this.service.getMyCourses(c.studentId, c.user, c.tenantId, c.schoolSlug); }
 

@@ -206,6 +206,13 @@ export class ParentPortalController {
     return this.service.getMyLearning(studentId, requestingUser, tenantId, schoolSlug);
   }
 
+  // ── Syllabus coverage (published syllabi + what's been covered) ──
+  @Get('students/:studentId/syllabus')
+  async getSyllabus(@Param('studentId') studentId: string, @Request() req: any) {
+    const { requestingUser, tenantId, schoolSlug } = this.ctx(req);
+    return this.service.getSyllabus(studentId, requestingUser, tenantId, schoolSlug);
+  }
+
   // ── LMS: My Courses ─────────────────────────────────────────
   @Get('students/:studentId/courses')
   async getMyCourses(@Param('studentId') studentId: string, @Request() req: any) {
