@@ -75,7 +75,8 @@ function svc(rows: any[] = []) {
   caseModel.find = jest.fn((f: any) => { const c: any = { sort: () => c, skip: () => c, limit: () => c, lean: async () => rows.filter((r) => String(r.raisedByUserId) === String(f.raisedByUserId) && r.schoolSlug === f.schoolSlug) }; return c; });
   caseModel.countDocuments = jest.fn(async (f: any) => rows.filter((r) => String(r.raisedByUserId) === String(f.raisedByUserId) && r.schoolSlug === f.schoolSlug).length);
   caseModel.findOne = jest.fn((f: any) => ({ lean: async () => rows.find((r) => String(r._id) === String(f._id) && r.schoolSlug === f.schoolSlug && String(r.raisedByUserId) === String(f.raisedByUserId)) || null }));
-  const s = new (ComplaintsService as any)({ findById: () => ({ lean: async () => null }) }, caseModel, { findById: () => ({ lean: async () => null }) }, { sendEmail: jest.fn() });
+  const studentModel: any = { findOne: () => ({ select: () => ({ lean: async () => ({ firstName: 'Kid', lastName: 'One' }) }) }) };
+  const s = new (ComplaintsService as any)({ findOne: () => ({ lean: async () => null }) }, caseModel, { findById: () => ({ lean: async () => null }) }, { sendEmail: jest.fn() }, studentModel);
   return { s: s as ComplaintsService, created };
 }
 const row = (over: any = {}) => ({ _id: oid(), caseNumber: 'CASE-9', title: 'Bus late', description: 'd', status: 'in_process', caseGroup: 'Transport', caseType: 'Bus', priority: 'high', raisedByUserId: ME, schoolSlug: 's', createdAt: new Date(), dueBy: new Date(),
@@ -131,7 +132,7 @@ describe('parent reads ONLY their own cases, in the parent projection', () => {
     const { s } = svc([open, closed]);
     const items = (await s.getMyCases('s', parent)).items as any[];
     for (const i of items) {
-      expect(Object.keys(i).sort()).toEqual(['caseGroup', 'caseNumber', 'caseType', 'closedAt', 'createdAt', 'description', 'dueBy', 'id', 'priority', 'resolution', 'status', 'studentId', 'studentName', 'title'].sort());
+      expect(Object.keys(i).sort()).toEqual(['caseGroup', 'caseNumber', 'caseType', 'closedAt', 'createdAt', 'description', 'dueBy', 'id', 'priority', 'resolution', 'resolutionNotes', 'status', 'studentId', 'studentName', 'title'].sort());
       expect(JSON.stringify(i)).not.toMatch(/internal note|Mr Staff|0300|notifiedAssignment|escalations|reassignments/);
     }
     expect(items.find((i) => i.status === 'closed').resolution).toBe('Fixed the route');

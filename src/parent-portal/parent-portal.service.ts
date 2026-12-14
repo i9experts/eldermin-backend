@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcryptjs';
@@ -23,6 +23,7 @@ import { Assignment, AssignmentDocument } from '../modules/teaching/schemas/assi
 import { AssignmentSubmission, AssignmentSubmissionDocument } from '../modules/teaching/schemas/assignment-submission.schema';
 import { ClassDiaryEntry, ClassDiaryEntryDocument } from '../modules/teaching/schemas/class-diary.schema';
 import { Staff, StaffDocument } from '../modules/hr/schemas/staff.schema';
+import { TeacherProfile, TeacherProfileDocument } from '../modules/teaching/schemas/teacher-profile.schema';
 import { Book, BookDocument } from '../modules/academics/schemas/book.schema';
 import { BookIssue, BookIssueDocument } from '../modules/academics/schemas/book-issue.schema';
 import { DocumentRecord, DocumentRecordDocument } from '../documents/schemas/documents.schema';
@@ -113,6 +114,8 @@ export class ParentPortalService {
     private nazraService: NazraService,
     // Guided Reading student player (Phase 3) - appended last for the same positional-construction reason as above.
     private guidedReadingService: GuidedReadingService,
+    // Teacher-id normalisation + class-teacher lookup for getTeachersForStudent - appended last for the same positional-construction reason as above.
+    @InjectModel(TeacherProfile.name) private teacherProfileModel: Model<TeacherProfileDocument>,
   ) {}
 
   // ── Device ping: a real "this parent has the app open" signal ──────
@@ -1060,27 +1063,99 @@ export class ParentPortalService {
     return this.ptmModel.find({ tenantId, studentId: new Types.ObjectId(studentId) }).sort({ scheduledDate: -1 }).lean();
   }
 
-  /** Teachers who actually teach this student's class (from the active timetable) - the choices for a PTM request. */
+  /** Teachers who actually teach this student's class (the choices for a PTM request). Same list the message composer uses. */
   async getPTMTeachers(studentId: string, requestingUser: ScopedUser, tenantId: string, schoolSlug: string) {
     assertStudentAccess(requestingUser, studentId);
+    return this.getTeachersForStudent(studentId, tenantId, schoolSlug);
+  }
+
+  /** Teachers a parent may message: the families' child's timetable teachers plus the section's class teacher. */
+  async getMessageableTeachers(studentId: string, requestingUser: ScopedUser, tenantId: string, schoolSlug: string) {
+    assertStudentAccess(requestingUser, studentId);
+    return this.getTeachersForStudent(studentId, tenantId, schoolSlug);
+  }
+
+  /**
+   * Single source of truth for "which teachers belong to this student". Sources: the class's active timetable (periods and
+   * split-group legs) and the section's class teacher (TeacherProfile). Every id is normalised to Staff._id (a timetable may
+   * hold a TeacherProfile._id, mapped through TeacherProfile.staffId), inactive staff are dropped and duplicates merged.
+   * Sorted class teacher first, then by name. Callers must have run assertStudentAccess already.
+   */
+  async getTeachersForStudent(studentId: string, tenantId: string, schoolSlug: string): Promise<Array<{ teacherId: string; teacherName: string; subjects: string[]; isClassTeacher: boolean }>> {
     const student: any = await this.studentModel.findOne({ _id: studentId, schoolSlug }).select('currentGrade currentSection').lean();
     if (!student) throw new NotFoundException('Student not found');
     const tt: any = await this.timetableModel.findOne({
       tenantId, gradeLevel: gradeMatcher(student.currentGrade), sectionName: sectionMatcher(student.currentSection), status: 'active',
     }).lean();
-    const seen = new Map<string, { teacherId: string; teacherName: string; subjects: Set<string> }>();
+
+    // raw timetable id -> { subjects, name from the timetable }
+    const raw = new Map<string, { subjects: Set<string>; name: string }>();
     for (const p of tt?.periods || []) {
       const legs = p.splitGroups?.length ? p.splitGroups : [p];
       for (const l of legs) {
         if (!l.teacherId) continue;
         const key = String(l.teacherId);
-        const e = seen.get(key) || { teacherId: key, teacherName: l.teacherName || '', subjects: new Set<string>() };
+        const e = raw.get(key) || { subjects: new Set<string>(), name: l.teacherName || '' };
         if (p.subject) e.subjects.add(p.subject);
-        seen.set(key, e);
+        raw.set(key, e);
       }
     }
-    return Array.from(seen.values()).map((e) => ({ teacherId: e.teacherId, teacherName: e.teacherName, subjects: Array.from(e.subjects) }))
-      .sort((a, b) => a.teacherName.localeCompare(b.teacherName));
+
+    const validOid = (v: any) => Types.ObjectId.isValid(String(v));
+    const rawIds = Array.from(raw.keys()).filter(validOid);
+    const staffById = new Map<string, any>();
+    const addStaff = (rows: any[]) => rows.forEach((r) => staffById.set(String(r._id), r));
+    if (rawIds.length) addStaff(await this.staffModel.find({ _id: { $in: rawIds }, tenantId }).select('firstName lastName userId isActive').lean() as any[]);
+
+    // timetable ids that are not Staff ids may be TeacherProfile ids: map them to the profile's Staff
+    const toStaff = new Map<string, string>(); // raw id -> Staff._id
+    for (const id of rawIds) if (staffById.has(id)) toStaff.set(id, id);
+    const unresolved = rawIds.filter((id) => !staffById.has(id));
+    if (unresolved.length && this.teacherProfileModel) {
+      const profiles: any[] = await this.teacherProfileModel.find({ _id: { $in: unresolved }, tenantId }).select('staffId').lean() as any[];
+      const need = profiles.map((p) => String(p.staffId)).filter((id) => validOid(id) && !staffById.has(id));
+      if (need.length) addStaff(await this.staffModel.find({ _id: { $in: need }, tenantId }).select('firstName lastName userId isActive').lean() as any[]);
+      for (const p of profiles) if (p.staffId && staffById.has(String(p.staffId))) toStaff.set(String(p._id), String(p.staffId));
+    }
+
+    const merged = new Map<string, { subjects: Set<string>; fallbackName: string; isClassTeacher: boolean }>();
+    for (const [rawId, e] of raw) {
+      const sid = toStaff.get(rawId);
+      if (!sid) continue; // neither a Staff nor a TeacherProfile id: cannot be messaged
+      const m = merged.get(sid) || { subjects: new Set<string>(), fallbackName: e.name, isClassTeacher: false };
+      e.subjects.forEach((x) => m.subjects.add(x));
+      merged.set(sid, m);
+    }
+
+    // the section's class teacher (mirrors staff-portal: classTeacherAssignments, else the legacy singular fields)
+    if (this.teacherProfileModel) {
+      const g = gradeMatcher(student.currentGrade), sec = sectionMatcher(student.currentSection);
+      const ctProfiles: any[] = await this.teacherProfileModel.find({
+        tenantId, isClassTeacher: true,
+        $or: [
+          { classTeacherAssignments: { $elemMatch: { gradeName: g, sectionName: sec } } },
+          { classTeacherOfGradeName: g, classTeacherOfSectionName: sec },
+        ],
+      }).select('staffId').lean() as any[];
+      const need = ctProfiles.map((p) => String(p.staffId)).filter((id) => validOid(id) && !staffById.has(id));
+      if (need.length) addStaff(await this.staffModel.find({ _id: { $in: need }, tenantId }).select('firstName lastName userId isActive').lean() as any[]);
+      for (const p of ctProfiles) {
+        const sid = String(p.staffId);
+        if (!staffById.has(sid)) continue;
+        const m = merged.get(sid) || { subjects: new Set<string>(), fallbackName: '', isClassTeacher: false };
+        m.isClassTeacher = true;
+        merged.set(sid, m);
+      }
+    }
+
+    const out: Array<{ teacherId: string; teacherName: string; subjects: string[]; isClassTeacher: boolean }> = [];
+    for (const [sid, m] of merged) {
+      const st = staffById.get(sid);
+      if (!st || st.isActive === false) continue;
+      const name = `${st.firstName || ''} ${st.lastName || ''}`.trim() || m.fallbackName;
+      out.push({ teacherId: sid, teacherName: name, subjects: Array.from(m.subjects), isClassTeacher: m.isClassTeacher });
+    }
+    return out.sort((a, b) => Number(b.isClassTeacher) - Number(a.isClassTeacher) || a.teacherName.localeCompare(b.teacherName));
   }
 
   /**
@@ -1400,12 +1475,25 @@ export class ParentPortalService {
     return this.threadModel.find({ guardianUserId: new Types.ObjectId(userId), schoolSlug }).sort({ lastMessageAt: -1 }).lean();
   }
 
-  async createThread(userId: string, guardianName: string, schoolSlug: string, requestingUser: ScopedUser, data: { subject: string; studentId?: string; studentName?: string; staffId: string; staffName: string; firstMessage: string }) {
-    if (data.studentId) assertStudentAccess(requestingUser, data.studentId);
+  /**
+   * Parent starts a conversation with one of their child's teachers. The teacher must be in getTeachersForStudent (403 otherwise);
+   * staff and student names come from the DB, never from the client.
+   */
+  async createThread(
+    userId: string, guardianName: string, schoolSlug: string, requestingUser: ScopedUser,
+    data: { studentId: string; staffId: string; subject: string; firstMessage: string }, tenantId?: string,
+  ) {
+    assertStudentAccess(requestingUser, data.studentId);
+    const tid = tenantId || (requestingUser as any)?.tenantId;
+    const teachers = await this.getTeachersForStudent(data.studentId, tid, schoolSlug);
+    const teacher = teachers.find((t) => t.teacherId === String(data.staffId));
+    if (!teacher) throw new ForbiddenException("You can only message your child's teachers.");
+    const student: any = await this.studentModel.findOne({ _id: data.studentId, schoolSlug }).select('firstName lastName').lean();
+    const studentName = `${student?.firstName || ''} ${student?.lastName || ''}`.trim();
     const thread = await this.threadModel.create({
-      subject: data.subject, studentId: data.studentId || null, studentName: data.studentName,
+      subject: data.subject, studentId: data.studentId, studentName,
       guardianUserId: userId, guardianName,
-      staffId: data.staffId, staffName: data.staffName,
+      staffId: data.staffId, staffName: teacher.teacherName,
       lastMessagePreview: data.firstMessage.slice(0, 140), lastMessageAt: new Date(), staffHasUnread: true,
       schoolSlug,
     });

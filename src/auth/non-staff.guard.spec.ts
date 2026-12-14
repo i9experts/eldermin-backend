@@ -313,7 +313,7 @@ const APP_PARENT_PORTAL_CALLS = [
   'GET students/:id/datesheet', 'GET students/:id/library',
   'GET students/:id/consent', 'POST students/:id/consent/:c/respond',
   'GET students/:id/leaves', 'POST students/:id/leaves',
-  'GET students/:id/ptm', 'GET students/:id/ptm/teachers', 'POST students/:id/ptm', 'POST students/:id/ptm/:m/cancel',
+  'GET students/:id/ptm', 'GET students/:id/ptm/teachers', 'GET students/:id/messageable-teachers', 'POST students/:id/ptm', 'POST students/:id/ptm/:m/cancel',
   'GET students/:id/home-tasks', 'POST students/:id/home-tasks/:t/complete',
   'GET notifications', 'POST notifications/:id/read', 'POST notifications/read-all',
   'POST device-ping',
@@ -357,8 +357,8 @@ describe('Parent-app regression: enforce mode, parent token', () => {
     expect(hit).toBeDefined();
     expect(guard.canActivate(ctxFor(ParentPortalController, hit!.name, parent, m))).toBe(true);
   });
-  it('covers all 63 parent-portal endpoints (method+path) the app calls that exist on main', () => {
-    expect(APP_PARENT_PORTAL_CALLS).toHaveLength(63);
+  it('covers all 64 parent-portal endpoints (method+path) the app calls that exist on main', () => {
+    expect(APP_PARENT_PORTAL_CALLS).toHaveLength(64);
   });
   it('reaches POST /complaints (feedback)', () => {
     expect(guard.canActivate(ctxFor(ComplaintsController, 'createCase', parent, 'POST'))).toBe(true);

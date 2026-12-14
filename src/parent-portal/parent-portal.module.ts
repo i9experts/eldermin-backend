@@ -13,6 +13,7 @@ import { Assignment, AssignmentSchema } from '../modules/teaching/schemas/assign
 import { AssignmentSubmission, AssignmentSubmissionSchema } from '../modules/teaching/schemas/assignment-submission.schema';
 import { ClassDiaryEntry, ClassDiaryEntrySchema } from '../modules/teaching/schemas/class-diary.schema';
 import { Staff, StaffSchema } from '../modules/hr/schemas/staff.schema';
+import { TeacherProfile, TeacherProfileSchema } from '../modules/teaching/schemas/teacher-profile.schema';
 import { Book, BookSchema } from '../modules/academics/schemas/book.schema';
 import { BookIssue, BookIssueSchema } from '../modules/academics/schemas/book-issue.schema';
 import { DocumentRecord, DocumentRecordSchema } from '../documents/schemas/documents.schema';
@@ -77,6 +78,7 @@ import { GuidedReadingModule } from '../guided-reading/guided-reading.module';
       { name: AssignmentSubmission.name, schema: AssignmentSubmissionSchema },
       { name: ClassDiaryEntry.name, schema: ClassDiaryEntrySchema },
       { name: Staff.name, schema: StaffSchema },
+      { name: TeacherProfile.name, schema: TeacherProfileSchema },
       { name: Book.name, schema: BookSchema },
       { name: BookIssue.name, schema: BookIssueSchema },
       { name: DocumentRecord.name, schema: DocumentRecordSchema },

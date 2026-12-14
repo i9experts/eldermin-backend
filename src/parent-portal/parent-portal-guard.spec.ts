@@ -110,6 +110,8 @@ describe('guardian-link ownership on every route that takes a student id', () =>
       // method (listCourseForumThreads etc.) that already ran
       // assertStudentAccess before reaching either of these.
       'assertStudentCanAccessCourse', 'studentDisplayName',
+      // shared teacher lookup: only called by getPTMTeachers / getMessageableTeachers / createThread, each of which runs assertStudentAccess first
+      'getTeachersForStudent',
     ];
     const files = [
       path.join(__dirname, 'parent-portal.service.ts'),

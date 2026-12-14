@@ -17,6 +17,7 @@ const CONSENT_ADMIN_ROLES = [
 export const PARENT_PORTAL_STAFF_ROLES: UserRole[] = Object.values(UserRole).filter((r) => !NON_STAFF_ROLES.includes(r));
 import { GuardianRefreshInterceptor } from './guardian-refresh.interceptor';
 import { ParentPortalService } from './parent-portal.service';
+import { CreateParentThreadDto, ParentThreadMessageDto } from './dto/parent-message.dto';
 import { HomeTasksService } from '../home-tasks/home-tasks.service';
 import { CompleteHomeTaskDto } from '../home-tasks/dto/home-task.dto';
 
@@ -463,6 +464,13 @@ export class ParentPortalController {
     return this.service.getPTMTeachers(studentId, requestingUser, tenantId, schoolSlug);
   }
 
+  /** Teachers the parent may start a conversation with (timetable teachers + class teacher; class teacher first). */
+  @Get('students/:studentId/messageable-teachers')
+  async getMessageableTeachers(@Param('studentId') studentId: string, @Request() req: any) {
+    const { requestingUser, tenantId, schoolSlug } = this.ctx(req);
+    return this.service.getMessageableTeachers(studentId, requestingUser, tenantId, schoolSlug);
+  }
+
   @Post('students/:studentId/ptm')
   @HttpCode(HttpStatus.CREATED)
   async requestPTM(
@@ -564,9 +572,9 @@ export class ParentPortalController {
 
   @Post('threads')
   @HttpCode(HttpStatus.CREATED)
-  async createThread(@Body() dto: any, @Request() req: any) {
-    const { userId, name, requestingUser, schoolSlug } = this.ctx(req);
-    return this.service.createThread(userId, name, schoolSlug, requestingUser, dto);
+  async createThread(@Body() dto: CreateParentThreadDto, @Request() req: any) {
+    const { userId, name, requestingUser, schoolSlug, tenantId } = this.ctx(req);
+    return this.service.createThread(userId, name, schoolSlug, requestingUser, dto, tenantId);
   }
 
   @Get('threads/:id/messages')
@@ -577,7 +585,7 @@ export class ParentPortalController {
 
   @Post('threads/:id/messages')
   @HttpCode(HttpStatus.CREATED)
-  async sendMessage(@Param('id') id: string, @Body() dto: { body: string }, @Request() req: any) {
+  async sendMessage(@Param('id') id: string, @Body() dto: ParentThreadMessageDto, @Request() req: any) {
     const { userId, name, schoolSlug } = this.ctx(req);
     return this.service.sendMessage(id, userId, name, schoolSlug, dto.body);
   }

@@ -6,6 +6,7 @@ import {
   ComplaintCaseType, ComplaintCaseTypeSchema,
   ComplaintCase, ComplaintCaseSchema,
 } from './schemas/complaint.schema';
+import { Student, StudentSchema } from '../students/schemas/student.schema';
 import { Staff, StaffSchema } from '../modules/hr/schemas/staff.schema';
 import { EmailModule } from '../email/email.module';
 
@@ -15,6 +16,7 @@ import { EmailModule } from '../email/email.module';
       { name: ComplaintCaseType.name, schema: ComplaintCaseTypeSchema },
       { name: ComplaintCase.name, schema: ComplaintCaseSchema },
       { name: Staff.name, schema: StaffSchema },
+      { name: Student.name, schema: StudentSchema },
     ]),
     EmailModule,
   ],

@@ -7,6 +7,7 @@ import {
   ComplaintCase, ComplaintCaseDocument,
 } from './schemas/complaint.schema';
 import { Staff, StaffDocument } from '../modules/hr/schemas/staff.schema';
+import { Student, StudentDocument } from '../students/schemas/student.schema';
 import { EmailService } from '../email/email.service';
 import { assertStudentAccess, resolveCampusScope, ScopedUser } from '../auth/scope.util';
 import { NON_STAFF_ROLES } from '../auth/admin-role-sets';
@@ -22,11 +23,19 @@ export class ComplaintsService {
     @InjectModel(ComplaintCase.name) private caseModel: Model<ComplaintCaseDocument>,
     @InjectModel(Staff.name) private staffModel: Model<StaffDocument>,
     private emailService: EmailService,
+    // appended last: existing specs construct this service positionally
+    @InjectModel(Student.name) private studentModel: Model<StudentDocument>,
   ) {}
 
   // ── Case Types (setup) ──────────────────────────────────────
   async getCaseTypes(schoolSlug: string) {
     return this.caseTypeModel.find({ schoolSlug, isActive: true }).sort({ caseGroup: 1, name: 1 }).lean();
+  }
+
+  /** Parent/student view of the categories: this school's ACTIVE case types, only what a parent needs to pick one (no SLA, escalation or assignee data). */
+  async getCaseTypesForNonStaff(schoolSlug: string) {
+    const rows: any[] = await this.caseTypeModel.find({ schoolSlug, isActive: true }).select('_id caseGroup name description').sort({ caseGroup: 1, name: 1 }).lean();
+    return rows.map((r) => ({ _id: r._id, caseGroup: r.caseGroup, name: r.name, description: r.description ?? null }));
   }
 
   async createCaseType(schoolSlug: string, data: any) {
@@ -57,7 +66,7 @@ export class ComplaintsService {
     if (!title || !description) throw new BadRequestException('A title and a description are required.');
     const out: any = {
       title, description,
-      caseTypeId: data?.caseTypeId && Types.ObjectId.isValid(String(data.caseTypeId)) ? String(data.caseTypeId) : undefined,
+      caseTypeId: data?.caseTypeId ? String(data.caseTypeId) : undefined,
       caseGroup: String(data?.caseGroup ?? 'Parent feedback').slice(0, 80), caseType: String(data?.caseType ?? 'Feedback').slice(0, 80),
       raisedByType: (user as any).role === 'student' ? 'student' : 'parent',
       raisedByName: (user as any).name || 'Parent',
@@ -68,9 +77,9 @@ export class ComplaintsService {
     if (data?.studentId) {
       if (!Types.ObjectId.isValid(String(data.studentId))) throw new BadRequestException('Invalid student id');
       assertStudentAccess(user, String(data.studentId));       // a parent: one of their linked children, else 403
-      out.studentId = String(data.studentId);
-      out.studentName = data.studentName ? String(data.studentName).slice(0, 120) : undefined;
+      out.studentId = String(data.studentId); // studentName is derived from the student record in createCase, never taken from the client
     }
+    if (out.caseTypeId && !Types.ObjectId.isValid(out.caseTypeId)) throw new BadRequestException('Invalid complaint category.');
     return out;
   }
 
@@ -81,8 +90,15 @@ export class ComplaintsService {
     let caseGroup = data.caseGroup, caseType = data.caseType;
     let defaultAssigneeDesignation: string | undefined;
 
+    if (nonStaff && data.studentId) {
+      const st: any = await this.studentModel.findOne({ _id: data.studentId, schoolSlug }).select('firstName lastName').lean();
+      if (!st) throw new BadRequestException('Student not found.');
+      data.studentName = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+    }
+
     if (data.caseTypeId) {
-      const type = await this.caseTypeModel.findById(data.caseTypeId).lean();
+      const type = await this.caseTypeModel.findOne({ _id: data.caseTypeId, schoolSlug, isActive: true }).lean();
+      if (!type && nonStaff) throw new BadRequestException('That complaint category is not available.');
       if (type) {
         slaHours = (type as any).slaHours;
         caseGroup = (type as any).caseGroup;
@@ -161,7 +177,10 @@ export class ComplaintsService {
     return {
       id: String(c._id), caseNumber: c.caseNumber, title: c.title, description: c.description, status: c.status,
       caseGroup: c.caseGroup, caseType: c.caseType, priority: c.priority, studentId: c.studentId ? String(c.studentId) : null, studentName: c.studentName || null,
-      createdAt: c.createdAt, dueBy: c.dueBy, closedAt: c.closedAt || null, resolution: c.status === 'closed' ? (c.resolutionNotes || null) : null,
+      createdAt: c.createdAt, dueBy: c.dueBy, closedAt: c.closedAt || null,
+      // `resolution` is the original key (kept for older app builds); `resolutionNotes` is the same text under the field's real name
+      resolution: c.status === 'closed' ? (c.resolutionNotes || null) : null,
+      resolutionNotes: c.status === 'closed' ? (c.resolutionNotes || null) : null,
     };
   }
 

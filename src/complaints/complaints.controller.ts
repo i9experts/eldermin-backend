@@ -68,6 +68,15 @@ export class ComplaintsController {
   }
 
   // Parent / student: their OWN cases only. Declared before ':id' so 'mine' is never read as a case id.
+  // Categories a parent/student may file under (whitelisted fields only). Declared before 'mine/:id' and ':id'.
+  @AllowNonStaff()
+  @Roles(UserRole.PARENT, UserRole.STUDENT)
+  @Get('mine/case-types')
+  async getMineCaseTypes(@Request() req: any) {
+    const { schoolSlug } = this.ctx(req);
+    return this.service.getCaseTypesForNonStaff(schoolSlug);
+  }
+
   @AllowNonStaff()
   @Roles(UserRole.PARENT, UserRole.STUDENT)
   @Get('mine')
