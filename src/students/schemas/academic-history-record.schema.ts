@@ -38,6 +38,9 @@ export class AcademicHistoryRecord {
 
   @Prop() teacherComment: string;
   @Prop({ default: false }) isLocked: boolean;
+  // Set when this record was written by Year-End Promotion (see
+  // src/promotion/), so undoing that promotion removes it again.
+  @Prop({ index: true, sparse: true }) promotionBatchId: string;
 
   @Prop({ required: true, index: true }) schoolSlug: string;
 }

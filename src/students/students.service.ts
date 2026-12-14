@@ -14,12 +14,15 @@ import { mergeBehaviour360 } from './student-360-behaviour.util';
 import { Model, Types } from 'mongoose';
 
 import { Student, StudentDocument } from './schemas/student.schema';
+import { SmsService } from '../email/sms.service';
 import { UploadService } from '../upload/upload.service';
 import { Family, FamilyDocument } from '../families/schemas/family.schema';
 import { Campus, Grade, GradeDocument, AcademicYear, AcademicYearDocument } from '../organization/schemas/organization.schema';
 import { GroupInstitution } from '../organization/schemas/group-institution.schema';
 import { CalendarEvent, CalendarEventDocument } from '../school-calendar/schemas/calendar-event.schema';
 import { FeeStructure, FeeStructureDocument, StudentFeeAssignment, StudentFeeAssignmentDocument } from '../finance/schemas/finance.schema';
+import { StudentLeave, StudentLeaveDocument } from '../parent-portal/schemas/consent-and-leave.schema';
+import { Notification, NotificationDocument } from '../parent-portal/schemas/notification-and-message.schema';
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 import * as fontkit from '@pdf-lib/fontkit';
 import * as fs from 'fs';
@@ -36,6 +39,9 @@ import { AcademicHistoryRecord, AcademicHistoryRecordDocument } from './schemas/
 import { EnrollmentField, EnrollmentFieldDocument } from './schemas/enrollment-field.schema';
 import { Syllabus, SyllabusDocument } from '../syllabus/schemas/syllabus.schema';
 import { LessonProgress, LessonProgressDocument } from '../syllabus/schemas/lesson-progress.schema';
+import { CourseEnrollment, CourseEnrollmentDocument } from '../syllabus/schemas/course-enrollment.schema';
+import { computeLessonLock } from '../syllabus/lesson-lock.util';
+import { buildCourseVisibilityFilter } from '../syllabus/course-visibility.util';
 import { QuizAttempt, QuizAttemptDocument } from '../assessments/schemas/quiz-attempt.schema';
 import {
   computeAttendanceRate, studentDayWeight, STUDENT_NON_SCHOOL_DAY_STATUSES,
@@ -53,7 +59,7 @@ import {
 import { resolveCampusScope, ScopedUser } from '../auth/scope.util';
 import { dedupeGuardians, guardianDedupeKey } from './guardian-dedupe.util';
 import { normalizePhone } from '../common/utils/phone.util';
-import { gradeMatcher, sectionMatcher } from '../common/utils/class-match.util';
+import { gradeMatcher, sectionMatcher, normalizeGradeName, normalizeSectionName } from '../common/utils/class-match.util';
 import { resolveClassSectionScope } from '../auth/scope.util';
 import { assertValidObjectId } from '../common/utils/object-id.util';
 import { TEACHER_STUDENT_SELECT, stripTeacherSensitive } from './teacher-student-projection.util';
@@ -149,6 +155,20 @@ export class StudentsService {
     // B1: the Student 360 behaviour block is a union of behaviour_records (the Behaviour module / parent app store) and the
     // legacy student_behaviour. Optional so older constructions (specs) keep working: without it the block is legacy-only.
     @Optional() @InjectModel(BehaviourRecord.name) private behaviourRecordModel?: Model<BehaviourRecordDocument>,
+    // LMS Phase 1: appended at the end and optional, same reasoning as
+    // behaviourRecordModel above - every existing typed `new
+    // StudentsService(...)` test construction keeps compiling unchanged.
+    // Without it, getStudentLearning falls back to grade/section match
+    // only (no 'manual'/elective course support in that one admin view).
+    @Optional() @InjectModel(CourseEnrollment.name) private enrollmentModel?: Model<CourseEnrollmentDocument>,
+    // Admin Leave Requests tab: school admins reviewing parent-submitted StudentLeave
+    // requests regardless of class-teacher assignment (distinct from the class-teacher-only
+    // review in staff-portal.service.ts). Optional, appended last, same reasoning as above.
+    @Optional() @InjectModel(StudentLeave.name) private studentLeaveModel?: Model<StudentLeaveDocument>,
+    @Optional() @InjectModel(Notification.name) private notificationModel?: Model<NotificationDocument>,
+    // Absence/late SMS to guardians (per-school opt-in). Optional and last,
+    // same reasoning as the models above.
+    @Optional() private smsService?: SmsService,
   ) {}
 
   // ============================================================
@@ -457,7 +477,74 @@ export class StudentsService {
     };
   }
 
+  // ============================================================
+  // ROLL NUMBER DUPLICATE GUARD
+  // ============================================================
+  // Nothing anywhere previously stopped two students in the same class
+  // from being saved with the identical roll number - no unique index, no
+  // validation in any of the write paths (Add Student, Student 360 edit,
+  // Admissions enrollment, CSV import). Grade/section are free-text
+  // strings with no FK (see class-match.util.ts), so the check has to
+  // tolerate every stored spelling ('Grade 3' vs '3' vs 'G3', 'Section A'
+  // vs 'A') the same way getStudents/gradeMatcher/sectionMatcher already
+  // do, or it would miss real collisions / false-flag non-collisions.
+
+  /** The highest numeric roll number currently assigned to an active
+   * student in this class - used both to reject a duplicate with a useful
+   * "try the next one" message, and to let the UI suggest the next free
+   * number before the admin even picks one. Non-numeric roll numbers
+   * (rare, but free-text) are ignored for the "last used" calculation. */
+  async getLastRollNumberInClass(schoolSlug: string | undefined, grade?: string, section?: string, academicYear?: string): Promise<number | null> {
+    if (!grade || !schoolSlug) return null;
+    const filter: any = { schoolSlug, status: 'active', currentGrade: gradeMatcher(grade) };
+    if (section) filter.currentSection = sectionMatcher(section);
+    if (academicYear) filter.currentAcademicYear = academicYear;
+    const rows = await this.studentModel.find(filter).select('currentRollNumber').lean();
+    const numeric = rows
+      .map((r: any) => parseInt(String(r.currentRollNumber ?? '').trim(), 10))
+      .filter((n) => Number.isFinite(n));
+    return numeric.length ? Math.max(...numeric) : null;
+  }
+
+  private async findRollNumberCollision(
+    schoolSlug: string | undefined, grade: string | undefined, section: string | undefined,
+    academicYear: string | undefined, rollNumber: string | undefined, excludeStudentId?: string,
+  ): Promise<{ firstName?: string; lastName?: string } | null> {
+    const trimmed = String(rollNumber ?? '').trim();
+    if (!trimmed || !grade || !schoolSlug) return null;
+    const filter: any = { schoolSlug, status: 'active', currentGrade: gradeMatcher(grade), currentRollNumber: trimmed };
+    if (section) filter.currentSection = sectionMatcher(section);
+    if (academicYear) filter.currentAcademicYear = academicYear;
+    if (excludeStudentId) filter._id = { $ne: excludeStudentId };
+    return this.studentModel.findOne(filter).select('firstName lastName').lean() as any;
+  }
+
+  /** Throws ConflictException if `rollNumber` is already held by another
+   * active student in the same class - called from every entry point that
+   * can set/change a student's roll number (createStudent, updateStudent,
+   * createFromEnrollment, commitBulkImport). Reminds the admin of the
+   * class's current last-used sequence number so they can just pick the
+   * next one, rather than guessing a second time. */
+  private async assertRollNumberAvailable(
+    schoolSlug: string | undefined, grade: string | undefined, section: string | undefined,
+    academicYear: string | undefined, rollNumber: string | undefined, excludeStudentId?: string,
+  ): Promise<void> {
+    const trimmed = String(rollNumber ?? '').trim();
+    if (!trimmed) return;
+    const collision = await this.findRollNumberCollision(schoolSlug, grade, section, academicYear, trimmed, excludeStudentId);
+    if (!collision) return;
+    const last = await this.getLastRollNumberInClass(schoolSlug, grade, section, academicYear);
+    const holderName = [collision.firstName, collision.lastName].filter(Boolean).join(' ') || 'another student';
+    const classLabel = [grade, section].filter(Boolean).join(' - ');
+    throw new ConflictException(
+      `Roll number ${trimmed} is already assigned to ${holderName} in ${classLabel || 'this class'}.` +
+      (last !== null ? ` The last roll number currently used in this class is ${last} - try ${last + 1} or another free number.` : ' Please choose a different roll number.'),
+    );
+  }
+
   async createStudent(dto: CreateStudentDto): Promise<Student> {
+    await this.assertRollNumberAvailable(dto.schoolSlug, dto.currentGrade, dto.currentSection, dto.currentAcademicYear, dto.currentRollNumber);
+
     // studentId is required + unique on the schema but was never being
     // generated here (only the bulk-import path did this) - every single
     // create via this method was guaranteed to fail Mongoose's required-
@@ -549,6 +636,8 @@ export class StudentsService {
       schoolSlug: enrollmentData.schoolSlug,
     });
     if (existing) return existing;
+
+    await this.assertRollNumberAvailable(enrollmentData.schoolSlug, enrollmentData.grade, enrollmentData.section, enrollmentData.academicYear, enrollmentData.rollNumber);
 
     const student = new this.studentModel({
       firstName: enrollmentData.firstName,
@@ -813,6 +902,23 @@ export class StudentsService {
       for (const [key, value] of Object.entries(medical)) {
         if (value !== undefined) setDoc[`medical.${key}`] = value;
       }
+    }
+
+    // A roll-number edit (e.g. from Student 360) only sends currentRollNumber,
+    // not grade/section - fall back to the student's own current class so the
+    // duplicate check still runs against the right roster even when grade/
+    // section aren't part of this particular update.
+    if (setDoc.currentRollNumber !== undefined) {
+      const existing = await this.studentModel.findOne({ _id: id, schoolSlug }).select('currentGrade currentSection currentAcademicYear').lean();
+      if (!existing) throw new NotFoundException('Student not found');
+      await this.assertRollNumberAvailable(
+        schoolSlug,
+        setDoc.currentGrade ?? (existing as any).currentGrade,
+        setDoc.currentSection ?? (existing as any).currentSection,
+        setDoc.currentAcademicYear ?? (existing as any).currentAcademicYear,
+        setDoc.currentRollNumber,
+        id,
+      );
     }
     // Student Profile's own "Add/Edit Guardian" flow saves via this
     // generic PUT rather than the guardian-specific POST /guardians
@@ -1930,16 +2036,19 @@ export class StudentsService {
     if (!student) throw new NotFoundException('Student not found');
     if (!tenantId) return { courses: [], quizzes: { attempted: 0, graded: 0, avgPercentage: null, recent: [] } };
 
-    const filter: any = {
-      tenantId, gradeLevel: (student as any).currentGrade, publishedToStudents: true,
-      $or: [{ sectionName: (student as any).currentSection }, { sectionName: { $exists: false } }, { sectionName: null }],
-    };
-    if ((student as any).campusId) filter.campusId = new Types.ObjectId((student as any).campusId);
-
-    const [syllabi, quizAttempts] = await Promise.all([
-      this.syllabusModel.find(filter).sort({ subjectName: 1 }).lean(),
+    // LMS Phase 1: same shared visibility rule as Parent Portal's
+    // getMyCourses - 'auto_by_class' syllabi by grade/section/campus,
+    // 'manual' (elective) syllabi only via an active CourseEnrollment row,
+    // so this admin summary doesn't show (or miscount lessons from) an
+    // elective this student was never actually enrolled in.
+    const [enrolledSyllabusIds, quizAttempts] = await Promise.all([
+      this.enrollmentModel
+        ? this.enrollmentModel.find({ tenantId, studentId: new Types.ObjectId(id), status: 'active' }).distinct('syllabusId')
+        : Promise.resolve([]),
       this.quizAttemptModel.find({ studentId: new Types.ObjectId(id), schoolSlug }).sort({ submittedAt: -1 }).limit(20).lean(),
     ]);
+    const visibilityFilter = buildCourseVisibilityFilter(tenantId, student as any, enrolledSyllabusIds);
+    const syllabi = await this.syllabusModel.find(visibilityFilter).sort({ subjectName: 1 }).lean();
 
     let courses: any[] = [];
     if (syllabi.length > 0) {
@@ -1951,17 +2060,21 @@ export class StudentsService {
       courses = syllabi.map((s: any) => {
         let totalLessons = 0;
         let completedLessons = 0;
+        let availableLessons = 0;
         for (const u of s.units || []) {
           for (const t of u.topics || []) {
-            for (const l of t.lessons || []) {
+            const sortedLessons = (t.lessons || []).slice().sort((a: any, b: any) => a.order - b.order);
+            const isCompleted = (lessonNo: number) => progressByKey.get(`${s._id}-${u.unitNo}-${t.topicNo}-${lessonNo}`)?.status === 'completed';
+            sortedLessons.forEach((l: any, idx: number) => {
               totalLessons += 1;
-              if (progressByKey.get(`${s._id}-${u.unitNo}-${t.topicNo}-${l.lessonNo}`)?.status === 'completed') completedLessons += 1;
-            }
+              if (isCompleted(l.lessonNo)) completedLessons += 1;
+              if (!computeLessonLock(l, sortedLessons.slice(0, idx), t.sequentialLessons, isCompleted).locked) availableLessons += 1;
+            });
           }
         }
         return {
           syllabusId: s._id, subjectName: s.subjectName, teacherName: s.teacherName,
-          totalLessons, completedLessons,
+          totalLessons, completedLessons, availableLessons,
           completionPct: totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0,
         };
       }).filter((c: any) => c.totalLessons > 0);
@@ -2013,10 +2126,19 @@ export class StudentsService {
       }),
       this.studentModel.countDocuments({ ...filter, scholarshipHolder: true }),
       this.studentModel.countDocuments({ ...filter, specialNeeds: true }),
-      // Grade+Section breakdown — same as gradeDistribution but split further
+      // Grade+Section breakdown — same as gradeDistribution but split further.
+      // male/female counts added for the dashboard's "Students by class"
+      // gender-split bars (Academics breakdown widget) - additive fields,
+      // every existing caller that only reads grade/section/count is
+      // unaffected.
       this.studentModel.aggregate([
         { $match: { ...filter, status: 'active' } },
-        { $group: { _id: { grade: '$currentGrade', section: '$currentSection' }, count: { $sum: 1 } } },
+        { $group: {
+          _id: { grade: '$currentGrade', section: '$currentSection' },
+          count: { $sum: 1 },
+          male: { $sum: { $cond: [{ $eq: ['$gender', 'male'] }, 1, 0] } },
+          female: { $sum: { $cond: [{ $eq: ['$gender', 'female'] }, 1, 0] } },
+        } },
         { $sort: { '_id.grade': 1, '_id.section': 1 } },
       ]),
       // Min/max/avg age per grade+section, computed from dateOfBirth as of today.
@@ -2106,7 +2228,7 @@ export class StudentsService {
       },
       gradeDistribution,
       gradeSectionDistribution: gradeSectionDistribution.map((r: any) => ({
-        grade: r._id.grade, section: r._id.section, count: r.count,
+        grade: r._id.grade, section: r._id.section, count: r.count, male: r.male, female: r.female,
       })),
       sectionAgeStats: sectionAgeStats.map((r: any) => ({
         grade: r._id.grade, section: r._id.section,
@@ -2132,6 +2254,120 @@ export class StudentsService {
         outstanding: outstanding[0]?.total || 0,
       },
     };
+  }
+
+  // Class-wise attendance for a single day, for the Institution Overview
+  // dashboard's attendance widget - getDashboardStats' todayAttendance is
+  // school-wide only (no class breakdown, no Leave/Holiday/Unmarked
+  // buckets), and nothing else in the codebase aggregates attendance by
+  // class for one specific day. Every StudentAttendance.status value maps
+  // into exactly one of present/absent/leave/late, so totals always add up
+  // without an "other" bucket.
+  async getClassAttendanceDaySummary(schoolSlug: string, dateStr?: string) {
+    const date = dateStr ? new Date(dateStr) : new Date();
+    const dayStart = new Date(date);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayEnd = new Date(dayStart);
+    dayEnd.setDate(dayEnd.getDate() + 1);
+
+    const [classCounts, attendanceCounts, holiday] = await Promise.all([
+      this.studentModel.aggregate([
+        { $match: { schoolSlug, status: 'active' } },
+        { $group: { _id: { grade: '$currentGrade', section: '$currentSection' }, total: { $sum: 1 } } },
+      ]),
+      this.attendanceModel.aggregate([
+        { $match: { schoolSlug, date: { $gte: dayStart, $lt: dayEnd } } },
+        { $group: { _id: { grade: '$grade', section: '$section', status: '$status' }, count: { $sum: 1 } } },
+      ]),
+      // Same school-wide ('gradeLevels: []') holiday check assertValidSchoolDay
+      // uses above - this widget doesn't need the per-grade-scoped variant.
+      this.calendarEventModel.findOne({
+        schoolSlug, type: { $in: ['holiday', 'public_holiday'] }, gradeLevels: { $size: 0 },
+        startDate: { $lte: dayEnd }, endDate: { $gte: dayStart },
+      }).select('title').lean(),
+    ]);
+
+    const PRESENT_STATUSES = new Set(['present', 'half_day', 'half_day_am', 'half_day_pm']);
+    const LEAVE_STATUSES = new Set(['on_leave', 'excused', 'medical']);
+
+    type ClassRow = { grade: string; section: string; total: number; present: number; absent: number; leave: number; late: number };
+    const classMap = new Map<string, ClassRow>();
+    for (const c of classCounts as any[]) {
+      const grade = c._id.grade, section = c._id.section || '';
+      classMap.set(`${grade}|${section}`, { grade, section, total: c.total, present: 0, absent: 0, leave: 0, late: 0 });
+    }
+    for (const a of attendanceCounts as any[]) {
+      const row = classMap.get(`${a._id.grade}|${a._id.section || ''}`);
+      if (!row) continue; // attendance marked for a class with no currently-active students - ignore
+      if (PRESENT_STATUSES.has(a._id.status)) row.present += a.count;
+      else if (a._id.status === 'absent') row.absent += a.count;
+      else if (LEAVE_STATUSES.has(a._id.status)) row.leave += a.count;
+      else if (a._id.status === 'late') row.late += a.count;
+    }
+
+    const classes = Array.from(classMap.values())
+      .map((c) => ({ ...c, unmarked: Math.max(0, c.total - c.present - c.absent - c.leave - c.late) }))
+      .sort((a, b) => a.grade.localeCompare(b.grade) || a.section.localeCompare(b.section));
+
+    const totals = classes.reduce((acc, c) => {
+      acc.total += c.total; acc.present += c.present; acc.absent += c.absent;
+      acc.leave += c.leave; acc.late += c.late; acc.unmarked += c.unmarked;
+      return acc;
+    }, { total: 0, present: 0, absent: 0, leave: 0, late: 0, unmarked: 0 });
+
+    return {
+      date: dayStart.toISOString().slice(0, 10),
+      isHoliday: !!holiday,
+      holidayTitle: holiday?.title,
+      totals: {
+        ...totals,
+        classesCount: classes.length,
+        markedPct: totals.total ? Math.round(((totals.total - totals.unmarked) / totals.total) * 100) : 0,
+      },
+      classes,
+    };
+  }
+
+  // Student-side twin of HR's Staff getUpcomingReminders - same
+  // nextOccurrence/daysUntil math, over Student.dateOfBirth instead of
+  // Staff.dateOfBirth, for the dashboard's Birthdays widget. No existing
+  // query anywhere computes student birthday proximity.
+  async getUpcomingStudentBirthdays(schoolSlug: string, withinDays = 30) {
+    const students = await this.studentModel
+      .find({ schoolSlug, status: 'active', dateOfBirth: { $exists: true, $ne: null } },
+        { firstName: 1, lastName: 1, dateOfBirth: 1, currentGrade: 1, currentSection: 1 })
+      .lean();
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    const nextOccurrence = (date: Date) => {
+      const d = new Date(date);
+      const next = new Date(today.getFullYear(), d.getMonth(), d.getDate());
+      if (next < today) next.setFullYear(today.getFullYear() + 1);
+      return next;
+    };
+    const daysUntil = (d: Date) => Math.round((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+
+    const birthdays = students
+      .map((s: any) => {
+        const next = nextOccurrence(s.dateOfBirth);
+        const inDays = daysUntil(next);
+        return {
+          studentId: s._id,
+          name: `${s.firstName} ${s.lastName}`,
+          grade: s.currentGrade,
+          section: s.currentSection,
+          dateOfBirth: s.dateOfBirth,
+          date: next,
+          inDays,
+          type: 'birthday' as const,
+        };
+      })
+      .filter((b) => b.inDays <= withinDays)
+      .sort((a, b) => a.inDays - b.inDays);
+
+    return { birthdays };
   }
 
   // ============================================================
@@ -2234,7 +2470,7 @@ export class StudentsService {
     return saved;
   }
 
-  /** In-app heads-up to the guardian when their child is marked absent or late. */
+  /** In-app heads-up to the guardian when their child is marked absent or late, plus SMS if the school opted in. */
   private async notifyAttendance(schoolSlug: string, rows: Array<{ studentId: string; status?: string; date: Date }>) {
     for (const r of rows) {
       if (r.status !== 'absent' && r.status !== 'late') continue;
@@ -2243,6 +2479,29 @@ export class StudentsService {
         body: `Your child was marked ${r.status} on ${r.date.toDateString()}.`, relatedEntityId: String(r.studentId),
       });
     }
+    // Not awaited: sending a class's worth of SMS must never slow down or
+    // fail the attendance save itself.
+    void this.sendAttendanceSms(schoolSlug, rows).catch((err) => this.logger.warn(`Attendance SMS failed: ${err?.message}`));
+  }
+
+  private async sendAttendanceSms(schoolSlug: string, rows: Array<{ studentId: string; status?: string; date: Date }>) {
+    if (!this.smsService) return;
+    const flagged = rows.filter((r) => r.status === 'absent' || r.status === 'late');
+    if (!flagged.length) return;
+    const ids = flagged.map((r) => String(r.studentId)).filter((id) => Types.ObjectId.isValid(id));
+    const [students, school] = await Promise.all([
+      this.studentModel.find({ _id: { $in: ids }, schoolSlug }).select('firstName lastName guardians').lean(),
+      this.schoolModel.findOne({ slug: schoolSlug }).select('name').lean(),
+    ]);
+    const byId = new Map(students.map((s: any) => [String(s._id), s]));
+    const items = flagged.flatMap((r) => {
+      const s: any = byId.get(String(r.studentId));
+      if (!s) return [];
+      const guardians: any[] = Array.isArray(s.guardians) ? s.guardians : [];
+      const g = guardians.find((x) => x.isPrimary && x.phone) || guardians.find((x) => x.phone);
+      return [{ studentId: String(r.studentId), studentName: [s.firstName, s.lastName].filter(Boolean).join(' '), phone: g?.phone, status: r.status!, date: r.date }];
+    });
+    await this.smsService.sendAttendanceAlerts(schoolSlug, (school as any)?.name, items);
   }
 
   async bulkMarkAttendance(dto: BulkAttendanceDto) {
@@ -2721,8 +2980,17 @@ export class StudentsService {
   // ============================================================
   // BEHAVIOUR
   // ============================================================
+  /**
+   * Legacy student_behaviour store (web Student Profile "Log Behaviour", POST /students/behaviour). The student is looked up by id IN THE CALLER'S SCHOOL
+   * and the stored name always comes from that record (the client's name is never trusted, and the web does not send one); a missing category becomes
+   * 'general'. Unknown / other-school student -> 404, nothing written.
+   */
   async createBehaviour(dto: CreateBehaviourDto) {
-    const behaviour = new this.behaviourModel(dto);
+    if (!dto.schoolSlug) throw new BadRequestException('A school context is required.');
+    const student: any = await this.studentModel.findOne({ _id: dto.studentId, schoolSlug: dto.schoolSlug }).select('firstName lastName').lean();
+    if (!student) throw new NotFoundException('Student not found');
+    const studentName = `${student.firstName || ''} ${student.lastName || ''}`.trim() || 'Student';
+    const behaviour = new this.behaviourModel({ ...dto, studentName, category: dto.category || 'general' });
     return behaviour.save();
   }
 
@@ -3154,9 +3422,26 @@ export class StudentsService {
     const admissionMap = new Map(existingByAdmission.map((s: any) => [s.admissionNumber, s]));
 
     const existingAll = await this.studentModel.find({ schoolSlug })
-      .select('admissionNumber firstName lastName dateOfBirth').lean();
+      .select('admissionNumber firstName lastName dateOfBirth currentGrade currentSection currentAcademicYear currentRollNumber status').lean();
     const nameDobMap = new Map(existingAll.map((s: any) =>
       [`${(s.firstName || '').toLowerCase()}|${(s.lastName || '').toLowerCase()}|${s.dateOfBirth ? new Date(s.dateOfBirth).toISOString().slice(0, 10) : ''}`, s]));
+
+    // Same duplicate-roll-number guard as every other write path
+    // (createStudent/updateStudent/createFromEnrollment) - seeded from
+    // every already-active student, then updated as each row is processed
+    // so two rows in the SAME csv claiming the same roll number in the
+    // same class are caught too, not just collisions against pre-existing
+    // students.
+    const rollKey = (grade: any, section: any, year: any, roll: any) =>
+      `${normalizeGradeName(grade)}|${normalizeSectionName(section)}|${year || ''}|${String(roll ?? '').trim()}`;
+    const takenRollNumbers = new Map<string, string>();
+    for (const s of existingAll as any[]) {
+      if (s.status !== 'active' || !s.currentRollNumber) continue;
+      takenRollNumbers.set(
+        rollKey(s.currentGrade, s.currentSection, s.currentAcademicYear, s.currentRollNumber),
+        `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'another student',
+      );
+    }
 
     const toInsert: any[] = [];
     const updateOps: any[] = [];
@@ -3206,6 +3491,18 @@ export class StudentsService {
       if (existing) {
         if (duplicateAction === 'skip') { skipped++; continue; }
         if (duplicateAction === 'update') {
+          const newRoll = String(row.data.currentRollNumber ?? '').trim();
+          if (newRoll) {
+            const newKey = rollKey(row.data.currentGrade, row.data.currentSection, (existing as any).currentAcademicYear, newRoll);
+            const oldKey = rollKey((existing as any).currentGrade, (existing as any).currentSection, (existing as any).currentAcademicYear, (existing as any).currentRollNumber);
+            const holder = takenRollNumbers.get(newKey);
+            if (holder && newKey !== oldKey) {
+              failed.push({ row: row.row, error: `Roll number ${newRoll} is already used by ${holder} in this class - row skipped. Assign a different roll number and re-import this row.` });
+              continue;
+            }
+            if (oldKey !== newKey) takenRollNumbers.delete(oldKey);
+            takenRollNumbers.set(newKey, `${row.data.firstName || (existing as any).firstName || ''} ${row.data.lastName || (existing as any).lastName || ''}`.trim() || 'another student');
+          }
           const setFields: any = {
             currentGrade: row.data.currentGrade,
             currentSection: row.data.currentSection,
@@ -3238,6 +3535,17 @@ export class StudentsService {
           continue;
         }
         // duplicateAction === 'createAnyway' falls through to insert below
+      }
+
+      const newStudentRoll = String(row.data.currentRollNumber ?? '').trim();
+      if (newStudentRoll) {
+        const key = rollKey(row.data.currentGrade, row.data.currentSection, academicYear, newStudentRoll);
+        const holder = takenRollNumbers.get(key);
+        if (holder) {
+          failed.push({ row: row.row, error: `Roll number ${newStudentRoll} is already used by ${holder} in this class - row skipped. Assign a different roll number and re-import this row.` });
+          continue;
+        }
+        takenRollNumbers.set(key, `${row.data.firstName || ''} ${row.data.lastName || ''}`.trim() || 'another student');
       }
 
       const studentId = generateUniqueStudentId();
@@ -3438,5 +3746,57 @@ export class StudentsService {
       defaultFields.map(f => ({ ...f, schoolSlug })),
     );
     return { message: 'Default enrollment fields seeded', count: defaultFields.length };
+  }
+
+  // ============================================================
+  // ADMIN LEAVE REQUESTS — parent-submitted StudentLeave, reviewed by a
+  // school admin (any TEACHING_ADMIN_ROLES caller), regardless of whether
+  // they are the student's class teacher. See staff-portal.service.ts for
+  // the separate class-teacher-only review path used by the Teacher app.
+  // ============================================================
+
+  async listLeaveRequests(schoolSlug: string, query: { status?: string; limit?: string }) {
+    if (!this.studentLeaveModel) return { items: [] };
+    const limit = Math.min(Math.max(parseInt(query.limit || '50', 10) || 50, 1), 200);
+    const filter: any = { schoolSlug };
+    if (['pending', 'approved', 'rejected'].includes(query.status || '')) filter.status = query.status;
+    const items = await this.studentLeaveModel.find(filter).sort({ createdAt: -1 }).limit(limit).lean();
+    return { items };
+  }
+
+  async reviewLeaveRequest(
+    schoolSlug: string,
+    id: string,
+    dto: { status: 'approved' | 'rejected'; remarks?: string },
+    adminUser: any,
+  ) {
+    if (!this.studentLeaveModel) throw new NotFoundException('Leave request not found');
+    if (!Types.ObjectId.isValid(id)) throw new NotFoundException('Leave request not found');
+    const leave: any = await this.studentLeaveModel.findOne({ _id: id, schoolSlug });
+    if (!leave) throw new NotFoundException('Leave request not found');
+    if (leave.status !== 'pending') throw new ConflictException(`This request was already ${leave.status}.`);
+
+    leave.status = dto.status;
+    leave.approverName = adminUser?.name || 'School Admin';
+    leave.approverNote = dto.remarks?.trim() || undefined;
+    leave.approvedAt = new Date();
+    await leave.save();
+
+    if (this.notificationModel) {
+      try {
+        await this.notificationModel.create({
+          recipientUserId: leave.requestedByUserId,
+          schoolSlug,
+          type: 'leave_decision',
+          title: `Leave request ${dto.status}`,
+          body: `${leave.studentName}'s leave request was ${dto.status}${dto.remarks ? `: ${dto.remarks.slice(0, 120)}` : '.'}`,
+          relatedEntityId: String(leave._id),
+        });
+      } catch (err: any) {
+        this.logger.warn(`leave_decision notify failed: ${err?.message}`);
+      }
+    }
+
+    return leave.toObject();
   }
 }

@@ -68,8 +68,13 @@ export const NAZRA_PARAS: NazraParaDef[] = [
 
 export const NAZRA_PARA_COUNT = NAZRA_PARAS.length;
 
-export type NazraParaStatus = 'not_started' | 'in_progress' | 'completed' | 'needs_revision';
+// 'not_tracked' mirrors Qaida's QaidaTakhtiStatus - a Para this student was
+// never taught/recorded AT THIS SCHOOL (joined later / placed directly onto
+// a later Para after an entry assessment), excluded from completion%/
+// needs-revision math and from the "where is this student now" pointer.
+export type NazraParaStatus = 'not_started' | 'in_progress' | 'completed' | 'needs_revision' | 'not_tracked';
 export type NazraOverallStatus = 'not_started' | 'in_progress' | 'completed';
+export type NazraRecordType = 'full_history' | 'joined_later';
 
 // Common, specific tajweed/fluency error tags - the globally-taught Qur'an
 // recitation rules, distinct from Qaida's makhraj-primer error set since a
@@ -100,6 +105,10 @@ class SabaqAttempt {
 
   @Prop() pageFrom?: string;
   @Prop() pageTo?: string;
+  @Prop() surahNumber?: number;
+  @Prop() surahName?: string;
+  @Prop() ayahFrom?: number;
+  @Prop() ayahTo?: number;
 
   @Prop({ min: 1, max: 5 }) makhrajAccuracy?: number;
   @Prop({ min: 1, max: 5 }) tajweedAccuracy?: number;
@@ -115,7 +124,7 @@ const SabaqAttemptSchema = SchemaFactory.createForClass(SabaqAttempt);
 class ParaRecord {
   @Prop({ required: true }) paraNumber: number;
   @Prop({
-    enum: ['not_started', 'in_progress', 'completed', 'needs_revision'],
+    enum: ['not_started', 'in_progress', 'completed', 'needs_revision', 'not_tracked'],
     default: 'not_started',
   })
   status: NazraParaStatus;
@@ -134,11 +143,21 @@ const ParaRecordSchema = SchemaFactory.createForClass(ParaRecord);
 // A revision reference (used for both Sabqi and Manzil) - lighter than a
 // full Sabaq attempt since it's judging retention of an already-read
 // portion, not first-time correctness.
+//
+// surahNumber/surahName/ayahFrom/ayahTo replace the old pageFrom/pageTo
+// free-text page range with a precise, independently-checkable location
+// (a page number varies between Mushaf print editions; a Surah+Ayah
+// range doesn't). pageFrom/pageTo stay on the schema, unused by new
+// entries, purely so existing diary history keeps rendering correctly.
 @Schema({ _id: false })
 class RevisionEntry {
   @Prop({ required: true }) paraNumber: number;
   @Prop() pageFrom?: string;
   @Prop() pageTo?: string;
+  @Prop() surahNumber?: number;
+  @Prop() surahName?: string;
+  @Prop() ayahFrom?: number;
+  @Prop() ayahTo?: number;
   @Prop({ enum: RATINGS, required: true }) rating: string;
   @Prop({ type: [String], default: [] }) errorsNoted: string[];
   @Prop() remarks?: string;
@@ -153,6 +172,10 @@ class DiarySabaq {
   @Prop({ required: true }) paraNumber: number;
   @Prop() pageFrom?: string;
   @Prop() pageTo?: string;
+  @Prop() surahNumber?: number;
+  @Prop() surahName?: string;
+  @Prop() ayahFrom?: number;
+  @Prop() ayahTo?: number;
   @Prop({ min: 1, max: 5 }) makhrajAccuracy?: number;
   @Prop({ min: 1, max: 5 }) tajweedAccuracy?: number;
   @Prop({ min: 1, max: 5 }) fluency?: number;
@@ -218,6 +241,14 @@ export class NazraProgress {
   @Prop({ type: Types.ObjectId, ref: 'User' }) currentTeacherId?: Types.ObjectId;
 
   @Prop() overallRemarks?: string;
+
+  // Mirrors QaidaProgress.parentShared/parentSharedDate - see QaidaProgress.
+  @Prop({ default: true }) parentShared: boolean;
+  @Prop() parentSharedDate?: Date;
+
+  // Mirrors QaidaProgress.recordType/priorRecordNote - see QaidaProgress.
+  @Prop({ enum: ['full_history', 'joined_later'], default: 'full_history' }) recordType: NazraRecordType;
+  @Prop() priorRecordNote?: string;
 
   // The full daily diary log - every Sabaq/Sabqi/Manzil entry ever recorded,
   // oldest first, the single real record of "what did this student read and

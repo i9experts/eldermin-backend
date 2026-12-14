@@ -50,7 +50,8 @@ export class ParentAccessControlService {
 
   /**
    * Called from each of the 6 suspendable parent-app endpoints before
-   * returning real data. Only ever enforced for the PARENT role itself -
+   * returning real data. Enforced for parents and for students' own
+   * logins (see below) -
    * staff/admin viewing the same endpoint (e.g. a support impersonation
    * screen) are never blocked by a restriction placed on a parent account.
    */
@@ -61,6 +62,18 @@ export class ParentAccessControlService {
     feature: ParentFeatureKey,
   ): Promise<FeatureCheckResult> {
     const role = requestingUser.role || requestingUser.primaryRole;
+    // A student's own login (student portal) is blocked from a feature
+    // whenever it's suspended for any of their parents - otherwise a
+    // suspension placed on the family could be read around through the
+    // child's account.
+    if (role === 'student') {
+      if (!Types.ObjectId.isValid(studentId)) return { suspended: false };
+      const any = await this.model.findOne({
+        schoolSlug, studentId: new Types.ObjectId(studentId), [`features.${feature}.suspended`]: true,
+      }).lean();
+      const st = (any as any)?.features?.[feature as any];
+      return st?.suspended ? { suspended: true, reason: st.reason || undefined } : { suspended: false };
+    }
     if (role !== 'parent' || !requestingUser.userId) return { suspended: false };
 
     const record = await this.model.findOne({

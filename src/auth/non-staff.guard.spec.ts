@@ -298,16 +298,25 @@ const APP_PARENT_PORTAL_CALLS = [
   'GET circulars', 'POST circulars/:id/acknowledge', 'GET events',
   'GET students/:id/profile', 'GET students/:id/medical', 'GET students/:id/documents', 'GET students/:id/attendance',
   'GET students/:id/homework', 'POST students/:id/homework/:a/submit',
-  'GET students/:id/courses', 'POST students/:id/lessons/progress',
+  'GET students/:id/my-learning',
+  'GET students/:id/courses', 'POST students/:id/lessons/progress', 'GET students/:id/syllabus',
+  'GET students/:id/reading', 'GET students/:id/reading/:a', 'POST students/:id/reading/:a/complete',
+  'GET students/:id/courses/:a/forum/threads', 'GET students/:id/courses/:a/forum/threads/:b',
+  'POST students/:id/courses/:a/forum/threads', 'POST students/:id/courses/:a/forum/threads/:b/replies',
+  'DELETE students/:id/forum/threads/:a', 'DELETE students/:id/forum/replies/:a',
+  'GET students/:id/gamification/summary', 'GET students/:id/gamification/leaderboard',
+  'GET students/:id/qaida-nazra/home-log', 'POST students/:id/qaida-nazra/home-log', 'DELETE students/:id/qaida-nazra/home-log/:a',
+  'GET students/:id/qaida', 'GET students/:id/qaida/pdf', 'GET students/:id/nazra',
   'GET students/:id/quizzes', 'POST students/:id/quizzes/start', 'POST students/:id/quizzes/:a/submit',
   'GET students/:id/class-diary', 'GET students/:id/class-diary/:d/pdf', 'GET students/:id/learning-resources',
-  'GET students/:id/results', 'GET students/:id/dues', 'GET students/:id/behaviour', 'GET students/:id/timetable',
+  'GET students/:id/results', 'GET students/:id/results/:a/pdf', 'GET students/:id/term-report-cards', 'GET students/:id/dues', 'GET students/:id/behaviour', 'GET students/:id/timetable',
   'GET students/:id/datesheet', 'GET students/:id/library',
   'GET students/:id/consent', 'POST students/:id/consent/:c/respond',
   'GET students/:id/leaves', 'POST students/:id/leaves',
   'GET students/:id/ptm', 'GET students/:id/ptm/teachers', 'POST students/:id/ptm', 'POST students/:id/ptm/:m/cancel',
   'GET students/:id/home-tasks', 'POST students/:id/home-tasks/:t/complete',
   'GET notifications', 'POST notifications/:id/read', 'POST notifications/read-all',
+  'POST device-ping',
   'GET threads', 'POST threads', 'GET threads/:id/messages', 'POST threads/:id/messages',
 ];
 const STAFF_ONLY_HANDLERS = ['listConsentRequests', 'createConsentRequest', 'getConsentRequestResults', 'closeConsentRequest', 'linkGuardian', 'unlinkGuardian'];
@@ -348,8 +357,8 @@ describe('Parent-app regression: enforce mode, parent token', () => {
     expect(hit).toBeDefined();
     expect(guard.canActivate(ctxFor(ParentPortalController, hit!.name, parent, m))).toBe(true);
   });
-  it('covers all 41 parent-portal endpoints (method+path) the app calls that exist on main', () => {
-    expect(APP_PARENT_PORTAL_CALLS).toHaveLength(41);
+  it('covers all 63 parent-portal endpoints (method+path) the app calls that exist on main', () => {
+    expect(APP_PARENT_PORTAL_CALLS).toHaveLength(63);
   });
   it('reaches POST /complaints (feedback)', () => {
     expect(guard.canActivate(ctxFor(ComplaintsController, 'createCase', parent, 'POST'))).toBe(true);

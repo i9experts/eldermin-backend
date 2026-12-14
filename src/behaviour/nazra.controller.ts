@@ -7,10 +7,11 @@ import {
   Controller, Get, Post, Patch, Body, Param, Query, Request, UseGuards,
 } from '@nestjs/common';
 import { NazraService } from './nazra.service';
-import { InitNazraProgressDto, RecordNazraDiaryDto, UpdateParaStatusDto } from './dto/nazra.dto';
+import { BulkNazraDiaryDto, InitNazraProgressDto, RecordNazraDiaryDto, UpdateParaStatusDto } from './dto/nazra.dto';
 import { STAFF_WRITE_ROLES } from '../auth/role-sets';
 import { RolesOrModuleManage } from '../roles/decorators/roles-or-module-manage.decorator';
 import { BehaviourStaffOnlyGuard } from './guards/behaviour-staff-only.guard';
+import { resolveAcademicYearFallback } from '../common/utils/academic-year.util';
 
 // B0.2: parent / student / reseller tokens are denied on every route (both guard modes); staff access unchanged.
 @Controller('behaviour/nazra')
@@ -21,7 +22,7 @@ export class NazraController {
   private ctx(req: any) {
     return {
       schoolSlug: req?.user?.schoolSlug || req?.headers['x-school-slug'] || 'demo-school',
-      academicYear: req?.user?.academicYear || req?.headers['x-academic-year'] || '2025-26',
+      academicYear: req?.user?.academicYear || req?.headers['x-academic-year'] || resolveAcademicYearFallback(),
       userName: req?.user?.name || 'Admin',
       userId: req?.user?.userId,
       requestingUser: req?.user,
@@ -31,6 +32,11 @@ export class NazraController {
   @Get('paras')
   getParas() {
     return this.service.getParas();
+  }
+
+  @Get('surahs')
+  getSurahs() {
+    return this.service.getSurahs();
   }
 
   @Get('summary')
@@ -48,6 +54,13 @@ export class NazraController {
   ) {
     const { schoolSlug, requestingUser } = this.ctx(req);
     return this.service.getClassProgress(schoolSlug, grade, section, requestingUser, campusId);
+  }
+
+  @RolesOrModuleManage('behaviour', STAFF_WRITE_ROLES, { allowModuleWide: true })
+  @Post('class/diary')
+  async recordClassDiary(@Body() dto: BulkNazraDiaryDto, @Request() req: any) {
+    const { schoolSlug, academicYear, userName, userId, requestingUser } = this.ctx(req);
+    return this.service.recordClassDiary(schoolSlug, academicYear, dto, userName, userId, requestingUser);
   }
 
   @Get('students/:studentId')
@@ -105,5 +118,16 @@ export class NazraController {
   ) {
     const { schoolSlug } = this.ctx(req);
     return this.service.updateOverallRemarks(studentId, schoolSlug, dto.remarks);
+  }
+
+  @RolesOrModuleManage('behaviour', STAFF_WRITE_ROLES, { allowModuleWide: true })
+  @Patch('students/:studentId/share')
+  async updateParentShared(
+    @Param('studentId') studentId: string,
+    @Body() dto: { parentShared: boolean },
+    @Request() req: any,
+  ) {
+    const { schoolSlug } = this.ctx(req);
+    return this.service.updateParentShared(studentId, schoolSlug, !!dto.parentShared);
   }
 }

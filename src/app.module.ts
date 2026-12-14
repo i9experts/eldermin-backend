@@ -9,6 +9,9 @@ import { AuthModule } from './modules/auth/auth.module';
 import { OrganizationModule } from './organization/organization.module';
 import { HrModule } from './modules/hr/hr.module';
 import { FinanceModule } from './finance/finance.module';
+import { ReportsModule } from './reports/reports.module';
+import { StudentPortalModule } from './student-portal/student-portal.module';
+import { PromotionModule } from './promotion/promotion.module';
 import { DocumentsModule } from './documents/documents.module';
 import { ProcurementModule } from './procurement/procurement.module';
 import { StudentsModule } from './students/students.module';
@@ -27,11 +30,13 @@ import { EmailModule } from './email/email.module';
 import { ComplianceModule } from './compliance/compliance.module';
 import { PdfModule } from './pdf/pdf.module';
 import { ReportTemplatesModule } from './modules/report-templates/report-templates.module';
+import { GuidedReadingModule } from './guided-reading/guided-reading.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { ModulesModule } from './modules/modules.module';
 import { FamiliesModule } from './families/families.module';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { LeadsModule } from './leads/leads.module';
+import { VisitRecordsModule } from './visit-records/visit-records.module';
 import { SupportModule } from './support/support.module';
 import { RolesModule } from './roles/roles.module';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
@@ -52,6 +57,9 @@ import { CertificatesModule } from './modules/certificates/certificates.module';
 import { AccountingIntegrationsModule } from './modules/accounting-integrations/accounting-integrations.module';
 import { SchoolCalendarModule } from './school-calendar/school-calendar.module';
 import { EventsModule } from './events/events.module';
+import { LmsModule } from './lms/lms.module';
+import { GamificationModule } from './gamification/gamification.module';
+import { AppVersionModule } from './app-version/app-version.module';
 
 import { idMatchConnectionFactory, IdMatchSelfTest } from './common/utils/id-match.selftest';
 @Module({
@@ -84,9 +92,13 @@ import { idMatchConnectionFactory, IdMatchSelfTest } from './common/utils/id-mat
     OrganizationModule,
     HrModule,
     FinanceModule,
+    ReportsModule,
+    StudentPortalModule,
+    PromotionModule,
     AccountingIntegrationsModule,
     SchoolCalendarModule,
     EventsModule,
+    AppVersionModule,
     ProcurementModule,
     StudentsModule,
     TeachingModule,
@@ -106,11 +118,13 @@ import { idMatchConnectionFactory, IdMatchSelfTest } from './common/utils/id-mat
     ComplianceModule,
     PdfModule,
     ReportTemplatesModule,
+    GuidedReadingModule,
     OnboardingModule,
     ModulesModule,
     FamiliesModule,
     AnalyticsModule,
     LeadsModule,
+    VisitRecordsModule,
     SupportModule,
     RolesModule,
     AuditLogModule,
@@ -123,6 +137,8 @@ import { idMatchConnectionFactory, IdMatchSelfTest } from './common/utils/id-mat
     KnowledgeBaseModule,
     IdCardsModule,
     CertificatesModule,
+    LmsModule,
+    GamificationModule,
   ],
   controllers: [AppController],
   providers: [

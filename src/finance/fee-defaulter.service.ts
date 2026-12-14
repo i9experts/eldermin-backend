@@ -256,7 +256,7 @@ export class FeeDefaulterService {
           reason = 'No guardian phone on file for this student';
         } else {
           const message = `${invoice.studentName}'s fee of PKR ${invoice.balanceDue.toLocaleString()} (Invoice ${invoice.invoiceNumber}) is overdue. Please pay at your earliest convenience.`;
-          const result = await this.smsService.sendSms(phone, message);
+          const result = await this.smsService.sendSms(phone, message, { schoolSlug: invoice.schoolSlug, context: 'fee_reminder' });
           status = result.sent ? 'sent' : 'failed';
           reason = result.reason;
         }

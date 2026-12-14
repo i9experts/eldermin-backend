@@ -12,6 +12,7 @@ import { TeacherProfile, TeacherProfileDocument } from '../teaching/schemas/teac
 import { Reseller, ResellerDocument } from '../../resellers/schemas/reseller.schema';
 import { PlatformRole, PlatformRoleDocument } from '../../super-admin/schemas/platform-role.schema';
 import { UsageLog, UsageLogDocument } from '../../super-admin/schemas/super-admin.schema';
+import { OnboardingSession, OnboardingSessionDocument } from '../../onboarding/schemas/onboarding-session.schema';
 import { recordLoginUsage } from '../../common/utils/usage-log.util';
 import { UploadService } from '../../upload/upload.service';
 import { RolesService } from '../../roles/roles.service';
@@ -38,6 +39,7 @@ export class AuthService {
     @InjectModel(Reseller.name) private resellerModel: Model<ResellerDocument>,
     @InjectModel(PlatformRole.name) private platformRoleModel: Model<PlatformRoleDocument>,
     @InjectModel(UsageLog.name) private usageLogModel: Model<UsageLogDocument>,
+    @InjectModel(OnboardingSession.name) private onboardingSessionModel: Model<OnboardingSessionDocument>,
     private jwtService: JwtService,
     private uploadService: UploadService,
     private rolesService: RolesService,
@@ -152,6 +154,44 @@ export class AuthService {
     const valid = await bcrypt.compare(password, hash);
     if (!valid) throw new UnauthorizedException('Invalid credentials');
 
+    return this.issueLoginSession(user, slug);
+  }
+
+  /**
+   * Student sign-in: school code (the tenant slug) + Student ID (their GR
+   * / admission number, however it's typed) + password. Students rarely
+   * have an email, so their accounts use `username` instead; see
+   * StudentLoginsService for how those accounts are created.
+   */
+  async loginStudent(schoolCode: string, studentLogin: string, password: string) {
+    const tenant: any = await this.tenantModel.findOne({ slug: String(schoolCode || '').toLowerCase().trim() }).lean();
+    const username = normalizeStudentUsername(studentLogin);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const user: any = tenant && username
+      ? await this.userModel.findOne({ tenantId: tenant._id, username, primaryRole: 'student', isActive: true }).lean()
+      : null;
+    if (!user) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH); // same timing as a wrong password
+      throw new UnauthorizedException('Invalid school code, Student ID or password');
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash || '');
+    if (!valid) throw new UnauthorizedException('Invalid school code, Student ID or password');
+    // A student who has left (graduated, transferred...) can't sign in, even if nobody disabled the login.
+    const student: any = user.linkedStudentId
+      ? await this.userModel.db.collection('students').findOne({ _id: user.linkedStudentId }, { projection: { status: 1 } })
+      : null;
+    if (!student || student.status !== 'active') throw new UnauthorizedException('This student account is no longer active. Please contact the school.');
+    return this.issueLoginSession(user, tenant.slug);
+  }
+
+  /**
+   * Everything after the credential check: tenant resolution, scope
+   * fields, permissions and the signed session. Shared by email login and
+   * student (school code + Student ID) login, so both issue identical
+   * sessions.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async issueLoginSession(user: any, slug?: string) {
     const role = user.primaryRole || user.role;
 
     // Eldermin Partner Network — Reseller Portal v1. A reseller_admin/
@@ -221,6 +261,22 @@ export class AuthService {
 
     const schoolSlug = tenant?.slug || slugToUse || null;
     await recordLoginUsage(this.usageLogModel, schoolSlug);
+
+    // Setup Wizard gating: Tenant.isSetupComplete defaults to false and is
+    // only ever flipped true by the self-service wizard's own completion
+    // step (OnboardingService.complete). A school Super Admin activates
+    // directly (CRM "Activate Institution") never goes through that wizard
+    // at all - Super Admin already does the equivalent setup work itself -
+    // so isSetupComplete sits stuck at false forever for every one of
+    // those schools, and the frontend would otherwise keep showing the
+    // Setup Wizard link/button on an already fully-active account with no
+    // real wizard step left to complete. An OnboardingSession document
+    // only ever gets created by the self-service signup flow
+    // (OnboardingService.register) - its absence is a reliable signal that
+    // this school was never meant to see the wizard in the first place,
+    // regardless of the stored flag's value.
+    const isSetupComplete = tenant?.isSetupComplete === true
+      || !(schoolSlug && await this.onboardingSessionModel.exists({ schoolSlug }));
     const permissions = await this.rolesService.getPermissionsForUser(user._id.toString());
     // Only ever computed for super_admin - every other role has no
     // customPlatformRoleId and this resolves to undefined for them,
@@ -319,6 +375,7 @@ export class AuthService {
         slug: tenant?.slug || slugToUse || null,
         plan: tenant?.plan || null,
         activeModules,
+        isSetupComplete,
       },
     };
   }
@@ -391,6 +448,30 @@ export class AuthService {
     return { message: 'Signed out of all sessions.' };
   }
 
+  /**
+   * Self-service password change for a logged-in user - distinct from
+   * forgotPassword/resetPassword (the no-session, email-link flow). Until
+   * now there was no authenticated way for anyone to change their own
+   * password short of asking Eldermin support, including school admins
+   * who may not even have inbox access set up for the reset-link flow.
+   * Does not bump tokenVersion: unlike a forgot-password reset, the caller
+   * is already proving who they are with a live session, so there's no
+   * need to end it (or every other device's) just for changing it here.
+   */
+  async changePassword(userId: string, currentPassword: string, newPassword: string) {
+    const user: any = await this.userModel.findById(userId);
+    if (!user || user.isActive === false) throw new UnauthorizedException('User not found');
+
+    const hash = user.passwordHash || user.password;
+    if (!hash) throw new UnauthorizedException('Invalid credentials');
+    const valid = await bcrypt.compare(currentPassword, hash);
+    if (!valid) throw new UnauthorizedException('Current password is incorrect');
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    await this.userModel.findByIdAndUpdate(user._id, { $set: { passwordHash } });
+    return { message: 'Password updated.' };
+  }
+
   async getMe(userId: string, tenantId: string) {
     const user: any = await this.userModel
       .findOne({ _id: userId, tenantId, isActive: true })
@@ -421,4 +502,25 @@ export class AuthService {
     if (!user) throw new UnauthorizedException('User not found');
     return { avatarUrl: url };
   }
+
+  // "Show Me Around" product tour. scope 'global' marks the one-time
+  // sidebar/topbar orientation tour (finished or skipped - either way the
+  // frontend won't auto-start it again); a module key (e.g. 'finance')
+  // records that module's own mini-tour as seen, independent of every
+  // other module's tour state.
+  async updateTourState(userId: string, tenantId: string, scope: string) {
+    const update = scope === 'global'
+      ? { $set: { globalTourCompleted: true, globalTourCompletedAt: new Date() } }
+      : { $addToSet: { moduleToursSeen: scope } };
+    const user = await this.userModel.findOneAndUpdate(
+      { _id: userId, tenantId }, update, { new: true },
+    ).select('globalTourCompleted globalTourCompletedAt moduleToursSeen');
+    if (!user) throw new UnauthorizedException('User not found');
+    return user;
+  }
+}
+
+/** Student IDs match however they're typed: "GR-0012", "gr 0012" and "gr0012" are the same login. */
+export function normalizeStudentUsername(raw: any): string {
+  return String(raw ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 40);
 }

@@ -26,6 +26,8 @@ import { Staff, StaffDocument } from '../modules/hr/schemas/staff.schema';
 import { TeacherProfile, TeacherProfileDocument } from '../modules/teaching/schemas/teacher-profile.schema';
 import { User, UserDocument } from '../modules/organization/schemas/user.schema';
 import { AppStoreConnectService } from '../integrations/app-store-connect/app-store-connect.service';
+import { CostCenter, CostCenterDocument } from '../finance/schemas/ledger.schema';
+import { ParentDevice, ParentDeviceDocument } from '../parent-portal/schemas/parent-device.schema';
 
 @Injectable()
 export class OrganizationService {
@@ -44,6 +46,8 @@ export class OrganizationService {
     @InjectModel(Staff.name) private staffModel: Model<StaffDocument>,
     @InjectModel(TeacherProfile.name) private teacherProfileModel: Model<TeacherProfileDocument>,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
+    @InjectModel(CostCenter.name) private costCenterModel: Model<CostCenterDocument>,
+    @InjectModel(ParentDevice.name) private parentDeviceModel: Model<ParentDeviceDocument>,
     private uploadService: UploadService,
     private appStoreConnectService: AppStoreConnectService,
   ) {}
@@ -741,7 +745,17 @@ export class OrganizationService {
   async updateDepartment(id: string, schoolSlug: string, dto: Partial<CreateDepartmentDto>) {
     const update: any = { ...dto };
     if ('campusId' in dto) update.campusId = dto.campusId || null;
-    return this.deptModel.findOneAndUpdate({ _id: id, schoolSlug }, { $set: update }, { new: true });
+    const dept = await this.deptModel.findOneAndUpdate({ _id: id, schoolSlug }, { $set: update }, { new: true });
+    // Keep any Cost Center synced from this Department (finance module) showing
+    // its current name, so Budget/Expense/Journal cost-center matching (which
+    // is done by name, not id) never silently drifts after a rename.
+    if (dept && 'name' in dto) {
+      await this.costCenterModel.updateMany(
+        { schoolSlug, departmentId: String(id) },
+        { $set: { name: dept.name } },
+      ).catch(() => undefined);
+    }
+    return dept;
   }
 
   // ── Designations ──────────────────────────────────────────
@@ -975,7 +989,25 @@ export class OrganizationService {
       for (const sid of u.guardianOfStudentIds || []) activatedStudentIds.add(String(sid));
     }
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const recentlyActiveParents = (parentUsers as any[]).filter((u: any) => u.lastLoginAt && new Date(u.lastLoginAt) >= sevenDaysAgo).length;
+
+    // Real install proxy: devices the app itself pinged us about (on login
+    // and on every cold start) - unlike `lastLoginAt`, this isn't a single
+    // overwritten timestamp, it's one row per device the parent actually
+    // has the app on, so it survives even if this particular parent hasn't
+    // logged in again recently.
+    const parentUserIds = (parentUsers as any[]).map((u: any) => u._id);
+    const devices = parentUserIds.length > 0
+      ? await this.parentDeviceModel.find({ userId: { $in: parentUserIds } }).select('platform firstSeenAt lastSeenAt').lean()
+      : [];
+    const totalDevicesRegistered = devices.length;
+    const devicesActiveLast7Days = (devices as any[]).filter((d: any) => new Date(d.lastSeenAt) >= sevenDaysAgo).length;
+    const devicesActiveLast30Days = (devices as any[]).filter((d: any) => new Date(d.lastSeenAt) >= thirtyDaysAgo).length;
+    const devicesByPlatform = (devices as any[]).reduce((acc: Record<string, number>, d: any) => {
+      acc[d.platform] = (acc[d.platform] || 0) + 1;
+      return acc;
+    }, {});
 
     const staffByCampus = tenantId
       ? await this.staffModel.aggregate([
@@ -1009,13 +1041,16 @@ export class OrganizationService {
     }
 
     return {
-      overall: { ...buildBucket(students as any[]), totalStaff, activatedParents: parentUsers.length, recentlyActiveParents },
+      overall: {
+        ...buildBucket(students as any[]), totalStaff, activatedParents: parentUsers.length, recentlyActiveParents,
+        totalDevicesRegistered, devicesActiveLast7Days, devicesActiveLast30Days, devicesByPlatform,
+      },
       campuses: campusRows,
       appleAppStoreDownloads,
       notes: {
         downloads: appleAppStoreDownloads.configured
-          ? 'Apple App Store downloads are now connected (via App Store Connect) and shown separately below - a download is not the same as activation, since a parent can install the app without ever logging in. Google Play download counts still aren’t connected yet. "Activated Parents" and "Activation Rate" above reflect actual parent app logins (a real, already-tracked signal), independent of either store’s download count.'
-          : 'Real app-store download counts require integrating the Google Play/App Store Developer APIs, which isn’t connected yet. These numbers reflect actual parent app logins (a real, already-tracked signal), not raw store downloads.',
+          ? 'Apple App Store downloads are now connected (via App Store Connect) and shown separately below - a download is not the same as activation, since a parent can install the app without ever logging in. Google Play download counts still aren’t connected yet. "Activated Parents" and "Activation Rate" above reflect actual parent app logins (a real, already-tracked signal), independent of either store’s download count. "Devices Registered" is the app’s own install signal: it pings us on every login and app open.'
+          : 'Real app-store download counts require integrating the Google Play/App Store Developer APIs, which isn’t connected yet. These numbers reflect actual parent app logins (a real, already-tracked signal), not raw store downloads. "Devices Registered" is the app’s own install signal: it pings us on every login and app open.',
         staffApp: 'Staff currently access Eldermin through the web dashboard - there is no separate staff mobile app login yet to measure activation for, so staff numbers above are headcount only.',
       },
     };

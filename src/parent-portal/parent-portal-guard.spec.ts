@@ -15,8 +15,11 @@ const proto: any = ParentPortalController.prototype;
 const routeNames = (): string[] =>
   Object.getOwnPropertyNames(proto).filter((n) => n !== 'constructor' && typeof proto[n] === 'function' && Reflect.getMetadata('path', proto[n]) !== undefined);
 
-// The six school-side routes (five when the branch was cut; getConsentRequestResults was added on main since): they keep their own method-level @Roles.
-const CONSENT = ['listConsentRequests', 'createConsentRequest', 'closeConsentRequest', 'getConsentRequestResults'];
+// The school-side routes that keep their own method-level @Roles(CONSENT_ADMIN_ROLES)
+// rather than inheriting the class's PARENT default - getPendingStudentLeaveCount
+// (Institution Overview dashboard's Academics widget) reuses the exact same
+// consent-admin role set as the original four consent routes.
+const CONSENT = ['listConsentRequests', 'createConsentRequest', 'closeConsentRequest', 'getConsentRequestResults', 'getPendingStudentLeaveCount'];
 const LINK = ['linkGuardian', 'unlinkGuardian'];
 const STAFF_ROUTES = [...CONSENT, ...LINK];
 
@@ -101,7 +104,13 @@ describe('guardian-link ownership on every route that takes a student id', () =>
   });
 
   it('every ParentPortalService / HomeTasksService method that takes a studentId checks ownership first (source scan)', () => {
-    const NOT_PARENT_METHODS = ['linkGuardianToStudents', 'unlinkGuardianFromStudent', 'createConsentRequest', 'checkFeatureSuspended'];
+    const NOT_PARENT_METHODS = [
+      'linkGuardianToStudents', 'unlinkGuardianFromStudent', 'createConsentRequest', 'checkFeatureSuspended',
+      // LMS Phase 4 forum helpers - private, always called from a public
+      // method (listCourseForumThreads etc.) that already ran
+      // assertStudentAccess before reaching either of these.
+      'assertStudentCanAccessCourse', 'studentDisplayName',
+    ];
     const files = [
       path.join(__dirname, 'parent-portal.service.ts'),
       path.join(__dirname, '..', 'home-tasks', 'home-tasks.service.ts'),

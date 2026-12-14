@@ -3,9 +3,13 @@ import { TEACHING_ADMIN_ROLES } from '../auth/role-sets';
 import { InjectModel } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
 import { Model, Types } from 'mongoose';
+import { notifyGuardiansOfStudents, schoolSlugForTenant } from '../common/utils/notify-guardians.util';
+import { gradeMatcher, sectionMatcher } from '../common/utils/class-match.util';
 import * as XLSX from 'xlsx';
 import { Syllabus, SyllabusDocument } from './schemas/syllabus.schema';
 import { SloTemplate, SloTemplateDocument } from './schemas/slo-template.schema';
+import { CourseEnrollment, CourseEnrollmentDocument } from './schemas/course-enrollment.schema';
+import { Student, StudentDocument } from '../students/schemas/student.schema';
 import { AcademicYear, AcademicYearDocument } from '../organization/schemas/organization.schema';
 import { Assignment, AssignmentDocument } from '../modules/teaching/schemas/assignment.schema';
 import { Staff, StaffDocument } from '../modules/hr/schemas/staff.schema';
@@ -16,7 +20,7 @@ import {
 } from './dto/syllabus.dto';
 import { resolveCampusScope, ScopedUser } from '../auth/scope.util';
 import {
-  isTeacherCaller, resolveTeacherIdentity, normaliseTeacherIdForWrite, assertOwnsTeacherDoc, TeacherIdentity,
+  isTeacherCaller, teacherIdsMatch, resolveTeacherIdentity, normaliseTeacherIdForWrite, assertOwnsTeacherDoc, TeacherIdentity,
 } from '../staff-portal/teacher-identity.util';
 
 @Injectable()
@@ -28,6 +32,8 @@ export class SyllabusService {
     @InjectModel(Assignment.name) private assignmentModel: Model<AssignmentDocument>,
     @InjectModel(Staff.name) private staffModel: Model<StaffDocument>,
     @InjectModel(TeacherProfile.name) private teacherProfileModel: Model<TeacherProfileDocument>,
+    @InjectModel(CourseEnrollment.name) private enrollmentModel: Model<CourseEnrollmentDocument>,
+    @InjectModel(Student.name) private studentModel: Model<StudentDocument>,
     private configService: ConfigService,
   ) {}
 
@@ -56,6 +62,33 @@ export class SyllabusService {
     if (!isTeacherCaller(requestingUser)) return;
     const me = await this.teacherIdentity(requestingUser!);
     assertOwnsTeacherDoc(me, syllabus.teacherId, 'You can only modify your own syllabus');
+  }
+
+  /**
+   * Saves an existing syllabus after a small, targeted change (mark a
+   * topic/sub-topic covered, add/edit/delete a lesson, generate a
+   * pacing guide...). `validateModifiedOnly` matters here: a plain
+   * `.save()` re-validates the ENTIRE document, including every other
+   * unit/topic/lesson the caller never touched - so one legacy/imported
+   * record elsewhere in the same syllabus (e.g. a lesson saved before
+   * `type` became required) silently turned every unrelated checkbox
+   * click on that whole syllabus into an unexplained "Internal server
+   * error", with the real Mongoose ValidationError only visible in
+   * Sentry, never to the admin who hit it. Only what actually changed
+   * needs to be valid; the rest keeps whatever state it already had.
+   * Anything that still fails after that (e.g. the field that actually
+   * WAS just edited is invalid) is reported back as a real, readable
+   * message instead of the generic 500.
+   */
+  private async saveSyllabus(syllabus: SyllabusDocument): Promise<void> {
+    try {
+      await syllabus.save({ validateModifiedOnly: true });
+    } catch (err: any) {
+      if (err?.name === 'ValidationError' || err?.name === 'CastError') {
+        throw new BadRequestException(`Could not save: ${err.message}`);
+      }
+      throw err;
+    }
   }
 
   // LMS Phase 3 - keeps a lesson's auto-spawned Assignment row in sync
@@ -134,6 +167,9 @@ export class SyllabusService {
       const me = await this.teacherIdentity(requestingUser!);
       payload.teacherId = normaliseTeacherIdForWrite(me, (dto as any).teacherId, 'You can only create a syllabus for yourself');
     }
+    // "Section (optional)" left blank arrives as "" - store it as no
+    // section (= the whole grade), the same as every reader expects.
+    if (isBlankSection(payload.sectionName)) delete payload.sectionName;
     const syllabus = new this.syllabusModel(payload);
     return syllabus.save();
   }
@@ -160,7 +196,7 @@ export class SyllabusService {
     // the teacher's behalf, which shouldn't hide it from that teacher).
     if (isTeacherCaller(requestingUser)) {
       const me = await this.teacherIdentity(requestingUser!);
-      filter.teacherId = new Types.ObjectId(me.staffId);
+      filter.teacherId = teacherIdsMatch(me);
     }
     return this.syllabusModel.find(filter).sort({ gradeLevel: 1, subjectName: 1 }).lean();
   }
@@ -211,7 +247,16 @@ export class SyllabusService {
       Object.assign(update, this.computeRollup(update.units));
     }
 
-    const updated = await this.syllabusModel.findOneAndUpdate({ _id: id, tenantId }, { $set: update }, { new: true });
+    const unset: Record<string, ''> = {};
+    if ('sectionName' in update && isBlankSection(update.sectionName)) {
+      delete update.sectionName;
+      unset.sectionName = '';
+    }
+    const updated = await this.syllabusModel.findOneAndUpdate(
+      { _id: id, tenantId },
+      Object.keys(unset).length ? { $set: update, $unset: unset } : { $set: update },
+      { new: true },
+    );
     return updated;
   }
 
@@ -245,10 +290,11 @@ export class SyllabusService {
       type: dto.type, url: dto.url, fileUrl: dto.fileUrl, fileName: dto.fileName,
       order: dto.order ?? topic.lessons.length, addedBy, addedAt: new Date(),
       dueDate: dto.dueDate ? new Date(dto.dueDate) : undefined,
+      releaseDate: dto.releaseDate ? new Date(dto.releaseDate) : undefined,
     };
     topic.lessons.push(lesson);
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     if (lesson.dueDate) await this.syncLessonAssignment(syllabus, dto.unitNo, dto.topicNo, lesson, addedBy);
     return syllabus;
   }
@@ -268,8 +314,9 @@ export class SyllabusService {
     if (dto.fileName != null) lesson.fileName = dto.fileName;
     if (dto.order != null) lesson.order = dto.order;
     if (dto.dueDate !== undefined) lesson.dueDate = dto.dueDate ? new Date(dto.dueDate) : undefined;
+    if (dto.releaseDate !== undefined) lesson.releaseDate = dto.releaseDate ? new Date(dto.releaseDate) : undefined;
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     await this.syncLessonAssignment(syllabus, dto.unitNo, dto.topicNo, lesson);
     return syllabus;
   }
@@ -283,7 +330,7 @@ export class SyllabusService {
     topic.lessons = (topic.lessons as any[]).filter((l: any) => l.lessonNo !== dto.lessonNo);
     if (topic.lessons.length === before) throw new NotFoundException(`Lesson ${dto.lessonNo} not found in topic ${dto.topicNo}`);
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     await this.assignmentModel.deleteOne({
       tenantId: syllabus.tenantId, autoSpawnKey: `lesson:${syllabus._id}:${dto.unitNo}:${dto.topicNo}:${dto.lessonNo}`,
     });
@@ -302,10 +349,114 @@ export class SyllabusService {
     const syllabus = await this.syllabusModel.findOneAndUpdate(
       { _id: id, tenantId },
       { $set: { publishedToStudents: published, publishedAt: published ? new Date() : undefined, publishedBy: published ? publishedBy : undefined } },
+      { new: false },
+    );
+    if (!syllabus) throw new NotFoundException('Syllabus not found');
+    const wasPublished = !!(syllabus as any).publishedToStudents;
+    (syllabus as any).publishedToStudents = published;
+    (syllabus as any).publishedAt = published ? new Date() : undefined;
+    (syllabus as any).publishedBy = published ? publishedBy : undefined;
+    // Tell the class's parents the first time it goes out (not on every
+    // re-publish click). Best-effort: never fails the publish itself.
+    if (published && !wasPublished) await this.notifyParentsSyllabusPublished(syllabus as any);
+    return syllabus;
+  }
+
+  /** In-app notification to the parents of every active student who can now see this syllabus. */
+  private async notifyParentsSyllabusPublished(s: any): Promise<number> {
+    try {
+      const db = this.syllabusModel.db;
+      const schoolSlug = await schoolSlugForTenant(db, s.tenantId);
+      if (!schoolSlug) return 0;
+      let studentIds: any[];
+      if (s.enrollmentMode === 'manual') {
+        studentIds = await this.enrollmentModel.find({ tenantId: s.tenantId, syllabusId: s._id, status: 'active' }).distinct('studentId');
+      } else {
+        const filter: any = { schoolSlug, status: 'active', currentGrade: gradeMatcher(s.gradeLevel) };
+        if (!isBlankSection(s.sectionName)) filter.currentSection = sectionMatcher(s.sectionName);
+        if (s.campusId) filter.campusId = String(s.campusId);
+        studentIds = (await this.studentModel.find(filter).select('_id').lean()).map((x: any) => x._id);
+      }
+      return await notifyGuardiansOfStudents(db, studentIds, {
+        schoolSlug, type: 'syllabus', relatedEntityId: String(s._id),
+        title: `${s.subjectName} syllabus is now available`,
+        body: `See the topics for ${s.subjectName}${s.term ? ` (${s.term})` : ''} and track what has been covered in class.`,
+      });
+    } catch {
+      return 0;
+    }
+  }
+
+  // ── LMS Phase 1: explicit enrollment ────────────────────────────
+  // Switching a syllabus to 'manual' doesn't touch any existing
+  // CourseEnrollment rows or drop any student currently seeing it via
+  // grade/section match - a teacher flips it, then uses enrollStudents
+  // below to actually build the roster. Switching back to
+  // 'auto_by_class' makes any CourseEnrollment rows irrelevant again
+  // (not deleted - a later switch back to 'manual' would see the same
+  // roster) since visibility reverts to grade/section match.
+  async setEnrollmentMode(tenantId: string, id: string, enrollmentMode: string, requestingUser?: ScopedUser) {
+    if (isTeacherCaller(requestingUser)) {
+      const existing = await this.syllabusModel.findOne({ _id: id, tenantId }).select('teacherId').lean();
+      if (!existing) throw new NotFoundException('Syllabus not found');
+      await this.assertSyllabusOwnership(existing as any, requestingUser);
+    }
+    const syllabus = await this.syllabusModel.findOneAndUpdate(
+      { _id: id, tenantId },
+      { $set: { enrollmentMode } },
       { new: true },
     );
     if (!syllabus) throw new NotFoundException('Syllabus not found');
     return syllabus;
+  }
+
+  async enrollStudents(tenantId: string, schoolSlug: string, id: string, studentIds: string[], enrolledBy: string, requestingUser?: ScopedUser) {
+    const syllabus = await this.syllabusModel.findOne({ _id: id, tenantId }).select('teacherId enrollmentMode').lean();
+    if (!syllabus) throw new NotFoundException('Syllabus not found');
+    await this.assertSyllabusOwnership(syllabus as any, requestingUser);
+    if ((syllabus as any).enrollmentMode !== 'manual') {
+      throw new BadRequestException('This course auto-enrolls by class - switch it to manual enrollment first.');
+    }
+    const students = await this.studentModel.find({ _id: { $in: studentIds }, schoolSlug }).select('firstName lastName').lean();
+    if (students.length !== studentIds.length) {
+      throw new BadRequestException('One or more students could not be found at this school.');
+    }
+    const tenantObjectId = new Types.ObjectId(tenantId);
+    const ops = students.map((s: any) => ({
+      updateOne: {
+        filter: { syllabusId: new Types.ObjectId(id), studentId: s._id },
+        update: {
+          $set: {
+            tenantId: tenantObjectId, schoolSlug, studentName: `${s.firstName || ''} ${s.lastName || ''}`.trim(),
+            status: 'active', enrolledBy, enrolledAt: new Date(),
+          },
+          $unset: { droppedAt: '' },
+        },
+        upsert: true,
+      },
+    }));
+    await this.enrollmentModel.bulkWrite(ops as any);
+    return this.listEnrollments(tenantId, id, requestingUser);
+  }
+
+  async unenrollStudent(tenantId: string, id: string, studentId: string, requestingUser?: ScopedUser) {
+    const syllabus = await this.syllabusModel.findOne({ _id: id, tenantId }).select('teacherId').lean();
+    if (!syllabus) throw new NotFoundException('Syllabus not found');
+    await this.assertSyllabusOwnership(syllabus as any, requestingUser);
+    const result = await this.enrollmentModel.findOneAndUpdate(
+      { syllabusId: id, studentId, tenantId },
+      { $set: { status: 'dropped', droppedAt: new Date() } },
+      { new: true },
+    );
+    if (!result) throw new NotFoundException('Enrollment not found');
+    return { message: 'Student unenrolled' };
+  }
+
+  async listEnrollments(tenantId: string, id: string, requestingUser?: ScopedUser) {
+    const syllabus = await this.syllabusModel.findOne({ _id: id, tenantId }).select('teacherId').lean();
+    if (!syllabus) throw new NotFoundException('Syllabus not found');
+    await this.assertSyllabusOwnership(syllabus as any, requestingUser);
+    return this.enrollmentModel.find({ syllabusId: id, tenantId, status: 'active' }).sort({ studentName: 1 }).lean();
   }
 
   async approve(tenantId: string, id: string, approverName: string) {
@@ -365,7 +516,7 @@ export class SyllabusService {
     const rollup = this.computeRollup(syllabus.units as any[]);
     Object.assign(syllabus, rollup, { lastTrackedAt: new Date() });
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     return syllabus;
   }
 
@@ -375,8 +526,18 @@ export class SyllabusService {
   // can be on different academic years/terms), grouped by subject/class
   // so a teacher sees their whole week in one place rather than
   // checking each class's syllabus separately.
-  async getTeacherWeeklyPlanner(tenantId: string, schoolSlug: string, teacherId: string) {
-    const syllabi = await this.syllabusModel.find({ tenantId, teacherId: new Types.ObjectId(teacherId), status: { $in: ['active', 'approved'] } }).lean();
+  async getTeacherWeeklyPlanner(tenantId: string, schoolSlug: string, teacherId: string, requestingUser?: ScopedUser) {
+    // A TEACHER caller always gets their OWN planner (both ids); the query param is ignored for them (it used to read any teacher's, and a
+    // malformed id was a 500). Other roles keep the param.
+    let teacherFilter: any;
+    if (isTeacherCaller(requestingUser)) teacherFilter = teacherIdsMatch(await this.teacherIdentity(requestingUser!));
+    else {
+      // no teacher chosen (the web only sends one once a teacher is picked): nothing to plan, as before (an absent id used to match nobody)
+      if (teacherId === undefined || teacherId === null || teacherId === '') return [];
+      if (!Types.ObjectId.isValid(String(teacherId))) throw new BadRequestException('teacherId must be a valid id');
+      teacherFilter = new Types.ObjectId(teacherId);
+    }
+    const syllabi = await this.syllabusModel.find({ tenantId, teacherId: teacherFilter, status: { $in: ['active', 'approved'] } }).lean();
 
     const results: any[] = [];
     for (const s of syllabi) {
@@ -548,7 +709,7 @@ export class SyllabusService {
     }
 
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     return syllabus;
   }
 
@@ -617,7 +778,7 @@ The four percentages must sum to exactly 100. Base the reasoning on real, sensib
     const rollup = this.computeRollup(syllabus.units as any[]);
     Object.assign(syllabus, rollup, { lastTrackedAt: new Date() });
     syllabus.markModified('units');
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     return syllabus;
   }
 
@@ -636,7 +797,7 @@ The four percentages must sum to exactly 100. Base the reasoning on real, sensib
       const rollup = this.computeRollup(syllabus.units as any[]);
       syllabus.trackStatus = rollup.trackStatus;
     }
-    await syllabus.save();
+    await this.saveSyllabus(syllabus);
     return syllabus;
   }
 
@@ -710,4 +871,8 @@ The four percentages must sum to exactly 100. Base the reasoning on real, sensib
       lastTrackedAt: s.lastTrackedAt,
     }));
   }
+}
+
+function isBlankSection(v: unknown): boolean {
+  return v === null || (typeof v === 'string' && !v.trim());
 }

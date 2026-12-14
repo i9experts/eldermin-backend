@@ -10,7 +10,7 @@ import {
   QaidaProgress, QaidaProgressDocument, QAIDA_TAKHTIS, QAIDA_TAKHTI_COUNT,
 } from './schemas/qaida-progress.schema';
 import { Student, StudentDocument } from '../students/schemas/student.schema';
-import { InitQaidaProgressDto, RecordTakhtiAttemptDto } from './dto/qaida.dto';
+import { BulkQaidaAttemptsDto, InitQaidaProgressDto, RecordTakhtiAttemptDto } from './dto/qaida.dto';
 import { assertValidObjectId } from '../common/utils/object-id.util';
 import { ScopedUser, resolveCampusScope } from '../auth/scope.util';
 
@@ -48,22 +48,40 @@ export class QaidaService {
     assertValidObjectId(studentId, 'student');
     const studentObjectId = new Types.ObjectId(studentId);
 
+    const setOnInsert: any = {
+      studentId: studentObjectId,
+      schoolSlug,
+      academicYear,
+      studentName: init.studentName,
+      grade: init.grade,
+      section: init.section,
+      campusId: requestingUser?.campusId
+        ? new Types.ObjectId(requestingUser.campusId)
+        : (init.campusId ? new Types.ObjectId(init.campusId) : null),
+      startDate: new Date(),
+    };
+
+    // A student who joined without a full Qaida history at this school:
+    // place them at their real starting board instead of the default
+    // "Takhti 1 in_progress" seed - everything before that board is marked
+    // 'not_tracked' (see QaidaTakhtiStatus), not 'not_started', so reports
+    // don't read as "behind" on boards the school was never responsible for.
+    if (init.recordType === 'joined_later' && init.startAtTakhti) {
+      setOnInsert.recordType = 'joined_later';
+      setOnInsert.priorRecordNote = init.priorRecordNote;
+      setOnInsert.takhtis = QAIDA_TAKHTIS.map((t) => ({
+        takhtiNumber: t.number,
+        status: t.number < init.startAtTakhti! ? 'not_tracked' : t.number === init.startAtTakhti ? 'in_progress' : 'not_started',
+        startedDate: t.number === init.startAtTakhti ? new Date() : undefined,
+        revisionCount: 0,
+        attempts: [],
+      }));
+      setOnInsert.currentTakhti = init.startAtTakhti;
+    }
+
     await this.progressModel.updateOne(
       { studentId: studentObjectId, schoolSlug },
-      {
-        $setOnInsert: {
-          studentId: studentObjectId,
-          schoolSlug,
-          academicYear,
-          studentName: init.studentName,
-          grade: init.grade,
-          section: init.section,
-          campusId: requestingUser?.campusId
-            ? new Types.ObjectId(requestingUser.campusId)
-            : (init.campusId ? new Types.ObjectId(init.campusId) : null),
-          startDate: new Date(),
-        },
-      },
+      { $setOnInsert: setOnInsert },
       { upsert: true },
     );
 
@@ -84,8 +102,11 @@ export class QaidaService {
   // the student detail view and the PDF report can never disagree about
   // "where is this student right now".
   private recomputePointer(progress: QaidaProgressDocument) {
+    // 'not_tracked' boards (joined-later students - see QaidaTakhtiStatus)
+    // are skipped entirely: they're neither "done" nor "where the student
+    // currently is", just not this school's record to carry.
     const firstUnfinished = progress.takhtis.find(
-      (t) => t.status !== 'mastered',
+      (t) => t.status !== 'mastered' && t.status !== 'not_tracked',
     );
     if (!firstUnfinished) {
       progress.currentTakhti = QAIDA_TAKHTI_COUNT;
@@ -110,18 +131,14 @@ export class QaidaService {
     const record = progress.takhtis.find((t) => t.takhtiNumber === dto.takhtiNumber);
     if (!record) throw new BadRequestException(`Invalid takhti number: ${dto.takhtiNumber}`);
 
-    // A board can't be attempted before the one before it has at least been
-    // started - keeps the sequence honest even if a teacher's UI somehow
-    // sent an attempt for a board out of turn.
-    if (dto.takhtiNumber > 1) {
-      const previous = progress.takhtis.find((t) => t.takhtiNumber === dto.takhtiNumber - 1);
-      if (previous && previous.status === 'not_started') {
-        throw new BadRequestException(
-          `Takhti ${dto.takhtiNumber - 1} (${QAIDA_TAKHTIS[dto.takhtiNumber - 2].titleEn}) hasn't been started yet`,
-        );
-      }
-    }
-
+    // Deliberately no forward-only sequence check here (unlike Nazra's Para
+    // progression) - many Qaida classrooms run multiple teachers/groups off
+    // the same 16 boards at different paces, a child moves between a Qaida
+    // and Hifz/Nazra track mid-board, or a teacher wants to spot-check an
+    // earlier board without that counting as "regressing" the sequence. A
+    // teacher can record an attempt against any Takhti at any time; the
+    // mastery tracker (recomputePointer) still correctly reports "where is
+    // this student furthest along" regardless of recording order.
     const wasMastered = record.status === 'mastered';
     const attemptDate = dto.date ? new Date(dto.date) : new Date();
     record.attempts.push({
@@ -140,7 +157,10 @@ export class QaidaService {
 
     if (!record.startedDate) record.startedDate = attemptDate;
 
-    if (PASSING_RATINGS.includes(dto.rating)) {
+    if (PASSING_RATINGS.includes(dto.rating) && dto.completesTakhti === false) {
+      // A good sabaq partway through the board: keep the board open.
+      if (record.status !== 'mastered') record.status = 'in_progress';
+    } else if (PASSING_RATINGS.includes(dto.rating)) {
       record.status = 'mastered';
       record.masteredDate = new Date();
     } else {
@@ -156,6 +176,48 @@ export class QaidaService {
     this.recomputePointer(progress);
     await progress.save();
     return progress;
+  }
+
+  async recordClassAttempts(
+    schoolSlug: string,
+    academicYear: string,
+    dto: BulkQaidaAttemptsDto,
+    assessedBy: string,
+    assessedById?: string,
+    requestingUser?: ScopedUser,
+  ) {
+    // Only students who really are active in this school (and in the
+    // caller's campus scope) can be recorded - a stray id must never
+    // create a progress record for someone outside it.
+    const ids = dto.entries.map((e) => e.studentId);
+    const studentFilter: any = { schoolSlug, _id: { $in: ids.map((id) => new Types.ObjectId(id)) } };
+    const effectiveCampusId = requestingUser ? resolveCampusScope(requestingUser, dto.campusId) : dto.campusId;
+    if (effectiveCampusId) studentFilter.campusId = effectiveCampusId;
+    const known = new Set(
+      (await this.studentModel.find(studentFilter).select('_id').lean()).map((s: any) => String(s._id)),
+    );
+
+    const results: { studentId: string; ok: boolean; error?: string }[] = [];
+    for (const item of dto.entries) {
+      if (!known.has(item.studentId)) {
+        results.push({ studentId: item.studentId, ok: false, error: 'Student not found in this school' });
+        continue;
+      }
+      try {
+        await this.getOrInitProgress(
+          item.studentId, schoolSlug, academicYear,
+          { studentName: item.studentName, grade: dto.grade, section: dto.section, campusId: dto.campusId },
+          requestingUser,
+        );
+        const { studentId: _id, studentName: _name, ...attempt } = item;
+        await this.recordAttempt(item.studentId, schoolSlug, { ...attempt, date: item.date ?? dto.date }, assessedBy, assessedById);
+        results.push({ studentId: item.studentId, ok: true });
+      } catch (err: any) {
+        results.push({ studentId: item.studentId, ok: false, error: err?.message || 'Could not save' });
+      }
+    }
+    const saved = results.filter((r) => r.ok).length;
+    return { saved, failed: results.length - saved, results };
   }
 
   async updateTakhtiStatus(studentId: string, schoolSlug: string, takhtiNumber: number, status: string) {
@@ -177,6 +239,32 @@ export class QaidaService {
   async updateOverallRemarks(studentId: string, schoolSlug: string, remarks: string) {
     const progress = await this.getProgress(studentId, schoolSlug);
     progress.overallRemarks = remarks;
+    await progress.save();
+    return progress;
+  }
+
+  // Parent Portal read path - returns null rather than throwing for "no
+  // progress yet" AND for "progress exists but hasn't been shared", so a
+  // parent never learns from the response shape alone whether a record is
+  // merely unshared vs genuinely absent. Projection (which fields a parent
+  // may actually see) lives in parent-behaviour.projection.ts, same as
+  // Tarbiyah - this just gates on the one flag.
+  async getParentVisibleProgress(studentId: string, schoolSlug: string) {
+    assertValidObjectId(studentId, 'student');
+    const progress = await this.progressModel.findOne({
+      studentId: new Types.ObjectId(studentId), schoolSlug, parentShared: { $ne: false },
+    }).lean();
+    return progress || null;
+  }
+
+  // Same convention as TarbiyahService's share toggle: sharing stamps
+  // parentSharedDate (the moment the parent could first have seen this
+  // snapshot); un-sharing leaves that date alone so a prior share is never
+  // silently forgotten.
+  async updateParentShared(studentId: string, schoolSlug: string, parentShared: boolean) {
+    const progress = await this.getProgress(studentId, schoolSlug);
+    progress.parentShared = parentShared;
+    if (parentShared && !progress.parentSharedDate) progress.parentSharedDate = new Date();
     await progress.save();
     return progress;
   }
@@ -215,6 +303,23 @@ export class QaidaService {
       const masteredCount = progress
         ? progress.takhtis.filter((t: any) => t.status === 'mastered').length
         : 0;
+      // Mastery % is computed against the boards this school is actually
+      // responsible for - a joined-later student's 'not_tracked' boards
+      // (see QaidaTakhtiStatus) are excluded from the denominator rather
+      // than silently counting against them.
+      const trackedTakhtis = progress
+        ? progress.takhtis.filter((t: any) => t.status !== 'not_tracked').length
+        : QAIDA_TAKHTI_COUNT;
+      // Most recent sabaq across every board, so the next one can be
+      // pre-filled. Attempts can be recorded on any board in any order.
+      let lastAttempt: any = null;
+      for (const t of progress?.takhtis || []) {
+        for (const a of t.attempts || []) {
+          if (!lastAttempt || new Date(a.date) > new Date(lastAttempt.date)) {
+            lastAttempt = { takhtiNumber: t.takhtiNumber, sabaqFrom: a.sabaqFrom, sabaqTo: a.sabaqTo, rating: a.rating, date: a.date };
+          }
+        }
+      }
       return {
         studentId: s._id,
         studentName: [s.firstName, s.middleName, s.lastName].filter(Boolean).join(' '),
@@ -224,12 +329,16 @@ export class QaidaService {
         hasProgress: !!progress,
         currentTakhti: progress?.currentTakhti ?? 1,
         overallStatus: progress?.overallStatus ?? 'not_started',
+        recordType: progress?.recordType ?? 'full_history',
         masteredCount,
         totalTakhtis: QAIDA_TAKHTI_COUNT,
-        masteryPct: Math.round((masteredCount / QAIDA_TAKHTI_COUNT) * 100),
+        trackedTakhtis,
+        masteryPct: trackedTakhtis ? Math.round((masteredCount / trackedTakhtis) * 100) : 0,
         needsRevisionCount: progress
           ? progress.takhtis.filter((t: any) => t.status === 'needs_revision').length
           : 0,
+        lastAttempt,
+        lastAttemptDate: lastAttempt?.date ?? null,
         currentTeacher: progress?.currentTeacher,
       };
     });
@@ -302,6 +411,7 @@ export class QaidaService {
     });
 
     const masteredCount = takhtis.filter((t) => t.status === 'mastered').length;
+    const trackedTakhtis = takhtis.filter((t) => t.status !== 'not_tracked').length;
 
     // Aggregate every error tag ever noted, most frequent first - the
     // clearest "what does this student actually need to work on" signal
@@ -325,9 +435,12 @@ export class QaidaService {
       section: progress.section,
       currentTakhti: progress.currentTakhti,
       overallStatus: progress.overallStatus,
+      recordType: progress.recordType,
+      priorRecordNote: progress.priorRecordNote,
       masteredCount,
       totalTakhtis: QAIDA_TAKHTI_COUNT,
-      masteryPct: Math.round((masteredCount / QAIDA_TAKHTI_COUNT) * 100),
+      trackedTakhtis,
+      masteryPct: trackedTakhtis ? Math.round((masteredCount / trackedTakhtis) * 100) : 0,
       startDate: progress.startDate,
       completionDate: progress.completionDate,
       currentTeacher: progress.currentTeacher,

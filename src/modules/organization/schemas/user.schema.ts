@@ -93,6 +93,12 @@ export class User {
   @Prop({ type: Types.ObjectId, ref: 'Student', default: null })
   linkedStudentId: Types.ObjectId | null;
 
+  // Sign-in name for accounts without a real email - student logins use
+  // their GR / admission number here plus the school code (see
+  // AuthService.loginStudent). Unset for everyone else.
+  @Prop({ lowercase: true, trim: true })
+  username?: string;
+
   // ── Session revocation (S3) ── absent == 0. Tokens carry the value as claim `tv`; the JWT
   // strategy rejects a token whose tv differs. Bumped on deactivation, demotion, reactivation,
   // password reset and 'sign out everywhere'.
@@ -109,8 +115,19 @@ export class User {
   @Prop() staffAccessRevokedAt?: Date;
   @Prop() previousPrimaryRole?: string;
   @Prop({ type: Types.ObjectId, ref: 'Role', default: null }) previousCustomRoleId?: Types.ObjectId | null;
+
+  // ── "Show Me Around" product tour ── absent/false == never seen it yet,
+  // so the frontend auto-starts the global tour on this user's first
+  // login. moduleToursSeen tracks each per-module mini-tour independently
+  // (keyed by the module's sidebar id, e.g. 'finance') so dismissing one
+  // module's tour never affects another's.
+  @Prop({ default: false }) globalTourCompleted?: boolean;
+  @Prop() globalTourCompletedAt?: Date;
+  @Prop({ type: [String], default: [] }) moduleToursSeen?: string[];
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);
 UserSchema.index({ tenantId: 1, email: 1 }, { unique: true });
+UserSchema.index({ tenantId: 1, username: 1 }, { unique: true, partialFilterExpression: { username: { $type: 'string' } } });
+UserSchema.index({ linkedStudentId: 1 }, { sparse: true });
 UserSchema.index({ phone: 1 }, { sparse: true });
