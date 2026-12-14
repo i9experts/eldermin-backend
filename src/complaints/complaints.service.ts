@@ -9,7 +9,7 @@ import {
 import { Staff, StaffDocument } from '../modules/hr/schemas/staff.schema';
 import { Student, StudentDocument } from '../students/schemas/student.schema';
 import { EmailService } from '../email/email.service';
-import { assertStudentAccess, resolveCampusScope, ScopedUser } from '../auth/scope.util';
+import { assertStudentAccess, buildInclusiveCampusFilter, ScopedUser } from '../auth/scope.util';
 import { NON_STAFF_ROLES } from '../auth/admin-role-sets';
 
 const paged = (p = 1, l = 20) => ({ skip: (p - 1) * l, limit: l });
@@ -90,10 +90,14 @@ export class ComplaintsService {
     let caseGroup = data.caseGroup, caseType = data.caseType;
     let defaultAssigneeDesignation: string | undefined;
 
+    // A parent/student token carries no campus, so a case about a child takes that child's campus: otherwise a campus-scoped
+    // principal's Complaints board would never list it.
+    let studentCampusId: Types.ObjectId | null = null;
     if (nonStaff && data.studentId) {
-      const st: any = await this.studentModel.findOne({ _id: data.studentId, schoolSlug }).select('firstName lastName').lean();
+      const st: any = await this.studentModel.findOne({ _id: data.studentId, schoolSlug }).select('firstName lastName campusId').lean();
       if (!st) throw new BadRequestException('Student not found.');
       data.studentName = `${st.firstName || ''} ${st.lastName || ''}`.trim();
+      if (st.campusId && Types.ObjectId.isValid(String(st.campusId))) studentCampusId = new Types.ObjectId(String(st.campusId));
     }
 
     if (data.caseTypeId) {
@@ -129,7 +133,7 @@ export class ComplaintsService {
       status: 'open',
       slaHours, dueBy,
       schoolSlug,
-      campusId: requestingUser?.campusId ? new Types.ObjectId(requestingUser.campusId) : (!nonStaff && data.campusId ? new Types.ObjectId(data.campusId) : null),
+      campusId: requestingUser?.campusId ? new Types.ObjectId(requestingUser.campusId) : (nonStaff ? studentCampusId : (data.campusId ? new Types.ObjectId(data.campusId) : null)),
     });
     await complaintCase.save();
 
@@ -162,8 +166,9 @@ export class ComplaintsService {
     if (caseGroup) filter.caseGroup = caseGroup;
     if (assignedToId) filter.assignedToId = new Types.ObjectId(assignedToId);
     if (overdue === 'true') { filter.status = { $ne: 'closed' }; filter.dueBy = { $lt: new Date() }; }
-    const effectiveCampusId = requestingUser ? resolveCampusScope(requestingUser, requestedCampusId) : requestedCampusId;
-    if (effectiveCampusId) filter.campusId = effectiveCampusId;
+    // Campus-scoped staff see their campus's cases AND cases with no campus (e.g. general feedback a parent filed about no particular child).
+    const campusFilter = requestingUser ? buildInclusiveCampusFilter(requestingUser, requestedCampusId) : (requestedCampusId ? { campusId: requestedCampusId } : null);
+    if (campusFilter) Object.assign(filter, campusFilter);
 
     const [data, total] = await Promise.all([
       this.caseModel.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
@@ -217,8 +222,8 @@ export class ComplaintsService {
   /** Case Ageing - how long each open case has been sitting, matching EDAP's own "Case Ageing" report. */
   async getAgingReport(schoolSlug: string, requestingUser?: ScopedUser) {
     const filter: any = { schoolSlug, status: { $ne: 'closed' } };
-    const effectiveCampusId = requestingUser ? resolveCampusScope(requestingUser, undefined) : undefined;
-    if (effectiveCampusId) filter.campusId = effectiveCampusId;
+    const campusFilter = requestingUser ? buildInclusiveCampusFilter(requestingUser, undefined) : null;
+    if (campusFilter) Object.assign(filter, campusFilter);
 
     const cases = await this.caseModel.find(filter).lean();
     const now = Date.now();

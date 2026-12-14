@@ -56,3 +56,27 @@ describe('createCase: category + child validation for parents', () => {
     expect(created[0]).toMatchObject({ caseGroup: 'Transport', caseType: 'Bus Delay', slaHours: 24, studentName: 'Real Name' });
   });
 });
+
+describe('parent-filed cases are visible to campus-scoped staff', () => {
+  const CAMPUS = String(oid());
+  it('a case about a child takes the child\'s campus; a case about no child has no campus', async () => {
+    const created: any[] = [];
+    const caseModel: any = function (this: any, d: any) { Object.assign(this, d, { caseNumber: 'C1', save: async () => { created.push(this); } }); };
+    const studentModel: any = { findOne: () => ({ select: () => ({ lean: async () => ({ firstName: 'A', lastName: 'B', campusId: CAMPUS }) }) }) };
+    const s: any = new (ComplaintsService as any)({ findOne: async () => null }, caseModel, {}, { sendEmail: jest.fn() }, studentModel);
+    await s.createCase('a', { title: 't', description: 'd', studentId: String(CHILD) }, parent);
+    await s.createCase('a', { title: 't', description: 'd' }, parent);
+    expect(String(created[0].campusId)).toBe(CAMPUS);
+    expect(created[1].campusId).toBeNull();
+  });
+  it('the board and the ageing report match the staff member\'s campus OR no campus', async () => {
+    const find = jest.fn(() => { const c: any = { sort: () => c, skip: () => c, limit: () => c, lean: async () => [] }; return c; });
+    const countDocuments = jest.fn(async () => 0);
+    const s: any = new (ComplaintsService as any)({}, { find, countDocuments }, {}, {}, {});
+    const principal: any = { userId: 'u', role: 'principal', campusId: CAMPUS };
+    await s.getCases('a', {}, principal);
+    expect(find.mock.calls[0][0].$or).toEqual([{ campusId: CAMPUS }, { campusId: null }, { campusId: { $exists: false } }]);
+    await s.getAgingReport('a', principal);
+    expect(find.mock.calls[1][0].$or).toBeDefined();
+  });
+});
