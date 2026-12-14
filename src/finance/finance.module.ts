@@ -62,6 +62,7 @@ import { Family, FamilySchema } from '../families/schemas/family.schema';
 import { Campus, CampusSchema, Grade, GradeSchema, Department, DepartmentSchema } from '../organization/schemas/organization.schema';
 import { Tenant, TenantSchema } from '../modules/organization/schemas/tenant.schema';
 import { EmailModule } from '../email/email.module';
+import { StudentTransport, StudentTransportSchema, HostelAllocation, HostelAllocationSchema } from '../campus/campus.schema';
 import { FeeDefaulterService } from './fee-defaulter.service';
 import { FeeDefaulterController } from './fee-defaulter.controller';
 
@@ -69,6 +70,8 @@ import { FeeDefaulterController } from './fee-defaulter.controller';
   imports: [
     MongooseModule.forFeature([
       { name: ChartOfAccount.name, schema: COASchema },
+      { name: StudentTransport.name, schema: StudentTransportSchema },
+      { name: HostelAllocation.name, schema: HostelAllocationSchema },
       { name: FeeStructure.name, schema: FeeStructureSchema },
       { name: Invoice.name, schema: InvoiceSchema },
       { name: Payment.name, schema: PaymentSchema },
