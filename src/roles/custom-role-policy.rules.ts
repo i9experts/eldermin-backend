@@ -18,6 +18,12 @@ export interface PolicyRule {
   write: Alt[];
   /** non-GET calls that are read receipts rather than data changes (circular acknowledge): need only 'view'. */
   writeNeedsView?: boolean;
+  /**
+   * Writes (non-GET) on this rule are enforced (403) whatever CUSTOM_ROLE_GUARD_MODE says; reads still follow the global mode. For routes where a
+   * view-only custom role must never be able to change data: a base role in the route's @RolesOrModuleManage list passes that guard first, so
+   * this is the layer that makes the custom role's own level count.
+   */
+  enforceWrites?: boolean;
 }
 
 const A = (module: string, sub?: string): Alt => ({ module, sub });
@@ -33,7 +39,9 @@ export const POLICY_RULES: PolicyRule[] = [
   // Assessments page has no tab gating on the web; the Teaching "assessments" tab reads the same API
   { name: 'assessments', re: /^\/assessments(\/|$)/, read: [A('assessments'), A('teaching', 'assessments')], write: [A('assessments')] },
   // /syllabus: Academics page tab 'syllabus' AND Teaching tab 'syllabus'
-  { name: 'syllabus', re: /^\/syllabus(\/|$)/, read: [A('academics', 'syllabus'), A('teaching', 'syllabus')], write: [A('academics', 'syllabus'), A('teaching', 'syllabus')] },
+  // The course forum (discussion posts/replies) keeps the global mode; every other syllabus write (mark topic, lessons, publish, behind-schedule, PUT, enrollment...) is enforced.
+  { name: 'syllabus-forum', re: /^\/syllabus\/(forum|[^/]+\/forum)(\/|$)/, read: [A('academics', 'syllabus'), A('teaching', 'syllabus')], write: [A('academics', 'syllabus'), A('teaching', 'syllabus')] },
+  { name: 'syllabus', re: /^\/syllabus(\/|$)/, read: [A('academics', 'syllabus'), A('teaching', 'syllabus')], write: [A('academics', 'syllabus'), A('teaching', 'syllabus')], enforceWrites: true },
   // Behaviour page tabs: dashboard, records, tarbiyah, qaida, nazra, counselling, interventions, reports
   { name: 'behaviour-qaida', re: /^\/behaviour\/qaida(\/|$)/, read: [A('behaviour', 'qaida')], write: [A('behaviour', 'qaida')] },
   { name: 'behaviour-nazra', re: /^\/behaviour\/nazra(\/|$)/, read: [A('behaviour', 'nazra')], write: [A('behaviour', 'nazra')] },
@@ -83,7 +91,7 @@ export function altLevel(access: Array<{ moduleKey: string; level: 'view' | 'man
   return best;
 }
 
-export interface Decision { allowed: boolean; required: 'view' | 'manage'; rule: string; label: string }
+export interface Decision { allowed: boolean; required: 'view' | 'manage'; rule: string; label: string; enforce: boolean }
 
 export function decide(rule: PolicyRule, method: string, access: Parameters<typeof altLevel>[0]): Decision {
   const read = isReadMethod(method) || !!rule.writeNeedsView;
@@ -91,5 +99,5 @@ export function decide(rule: PolicyRule, method: string, access: Parameters<type
   const required: 'view' | 'manage' = read ? 'view' : 'manage';
   const allowed = alts.some((a) => rank(altLevel(access, a)) >= rank(required));
   const label = alts.map((a) => (a.sub ? `${a.module}:${a.sub}` : a.module)).join(' or ');
-  return { allowed, required, rule: rule.name, label };
+  return { allowed, required, rule: rule.name, label, enforce: !read && !!rule.enforceWrites };
 }

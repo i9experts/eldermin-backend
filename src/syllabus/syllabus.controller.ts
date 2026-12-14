@@ -122,6 +122,7 @@ export class SyllabusController {
     return this.service.create(req.user.tenantId, req.user.institutionId, req.user.userId, req.user.name, dto, req.user);
   }
 
+  @RolesOrModuleManage('academics', STAFF_WRITE_ROLES, { allowModuleWide: true })
   @Put(':id')
   update(@Request() req: any, @Param('id') id: string, @Body() dto: UpdateSyllabusDto) {
     return this.service.update(req.user.tenantId, id, dto, req.user);
@@ -151,6 +152,7 @@ export class SyllabusController {
     return this.service.markSubTopic(req.user.tenantId, id, dto, req.user);
   }
 
+  @RolesOrModuleManage('academics', STAFF_WRITE_ROLES, { allowModuleWide: true })
   @Patch(':id/behind-schedule')
   setBehindSchedule(@Request() req: any, @Param('id') id: string, @Body('behind') behind: boolean) {
     return this.service.setBehindSchedule(req.user.tenantId, id, behind, req.user);
