@@ -6,7 +6,7 @@ import { Role, RoleDocument } from '../schemas/role.schema';
 import { User, UserDocument } from '../../modules/organization/schemas/user.schema';
 import { IS_PUBLIC_KEY } from '../../auth/decorators';
 import { UserRole } from '../../auth/roles.enum';
-import { decide, matchRule, normalisePath } from '../custom-role-policy.rules';
+import { decide, isReadMethod, matchRule, normalisePath } from '../custom-role-policy.rules';
 
 export type CustomRoleGuardMode = 'log' | 'enforce';
 /** CUSTOM_ROLE_GUARD_MODE=enforce makes a would-deny a 403; anything else (default) only writes the structured log line. Read per request. */
@@ -79,14 +79,14 @@ export class CustomRolePolicyGuard implements CanActivate {
     catch (err) {
       // never turn a lookup failure into an access decision in log mode; in enforce fail closed
       this.logger.error(`Custom role lookup failed: ${(err as Error)?.message}`);
-      if (customRoleGuardMode() === 'enforce') throw new ForbiddenException('Access denied. Your role could not be verified.');
+      if (customRoleGuardMode() === 'enforce' || (rule.enforceWrites && !isReadMethod(method))) throw new ForbiddenException('Access denied. Your role could not be verified.');
       return true;
     }
     if (!entry.customRoleId) return true;                     // base-role staff: exactly as before
 
     const d = decide(rule, method, entry.roleMissing ? [] : entry.access);
     if (d.allowed) return true;
-    const mode = customRoleGuardMode();
+    const mode: CustomRoleGuardMode = d.enforce ? 'enforce' : customRoleGuardMode();
     this.logger.warn(JSON.stringify({
       event: 'custom_role_guard', mode, decision: mode === 'enforce' ? 'denied' : 'would_deny',
       reason: entry.roleMissing ? 'role_missing' : 'grant_insufficient', rule: d.rule, required: d.required, needs: d.label,

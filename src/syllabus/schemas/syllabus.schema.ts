@@ -188,6 +188,8 @@ export class Syllabus {
   @Prop({ default: false }) publishedToStudents: boolean;
   @Prop() publishedAt: Date;
   @Prop() publishedBy: string;
+  // Set the first time parents are notified that this syllabus is published; never cleared, so unpublish/republish does not notify again.
+  @Prop() parentsNotifiedAt: Date;
 
   // ── LMS Phase 1: explicit enrollment ────────────────────────────
   // 'auto_by_class' (the default, and every syllabus that existed before

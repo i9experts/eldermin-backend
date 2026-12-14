@@ -353,12 +353,31 @@ export class SyllabusService {
     );
     if (!syllabus) throw new NotFoundException('Syllabus not found');
     const wasPublished = !!(syllabus as any).publishedToStudents;
+    const alreadyNotified = !!(syllabus as any).parentsNotifiedAt;
     (syllabus as any).publishedToStudents = published;
     (syllabus as any).publishedAt = published ? new Date() : undefined;
     (syllabus as any).publishedBy = published ? publishedBy : undefined;
-    // Tell the class's parents the first time it goes out (not on every
-    // re-publish click). Best-effort: never fails the publish itself.
-    if (published && !wasPublished) await this.notifyParentsSyllabusPublished(syllabus as any);
+    // Tell the class's parents ONCE, the first time it ever goes out - not on a re-publish click and not after an
+    // unpublish/republish. `parentsNotifiedAt` is claimed atomically (so two concurrent publishes cannot both notify) and is never
+    // cleared. A syllabus that was published before this flag existed was already notified under the old rule, so unpublishing it
+    // records the flag too. Best-effort: nothing here ever fails the publish itself.
+    try {
+      if (published && !wasPublished && !alreadyNotified) {
+        const claimed = await this.syllabusModel.findOneAndUpdate(
+          { _id: id, tenantId, parentsNotifiedAt: { $exists: false } },
+          { $set: { parentsNotifiedAt: new Date() } },
+          { new: true },
+        );
+        if (claimed) {
+          (syllabus as any).parentsNotifiedAt = (claimed as any).parentsNotifiedAt;
+          await this.notifyParentsSyllabusPublished(syllabus as any);
+        }
+      } else if (!published && wasPublished && !alreadyNotified) {
+        await this.syllabusModel.updateOne({ _id: id, tenantId, parentsNotifiedAt: { $exists: false } }, { $set: { parentsNotifiedAt: new Date() } });
+      }
+    } catch {
+      /* the publish already succeeded */
+    }
     return syllabus;
   }
 
@@ -768,6 +787,9 @@ The four percentages must sum to exactly 100. Base the reasoning on real, sensib
     if (!unit) throw new NotFoundException(`Unit ${dto.unitNo} not found`);
     const topic = (unit.topics as any[]).find((t: any) => t.topicNo === dto.topicNo);
     if (!topic) throw new NotFoundException(`Topic ${dto.topicNo} not found in unit ${dto.unitNo}`);
+    if (Array.isArray(topic.subTopics) && topic.subTopics.length > 0) {
+      throw new BadRequestException('This topic has sub-topics, so its coverage comes from them. Mark the sub-topics instead.');
+    }
 
     topic.isCovered = dto.isCovered;
     topic.coveredDate = dto.isCovered ? new Date() : undefined;
